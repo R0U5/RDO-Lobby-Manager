@@ -290,7 +290,7 @@ class AppController:
             _LOG.warning("Could not create backup before apply: %s", exc)
 
         try:
-            self.meta_store.apply_lobby(lobby.passphrase, lines=2)
+            self.meta_store.apply_lobby(lobby.passphrase, lines=lobby.max_players)
         except MetaFileNotFoundError:
             return False, "Meta file not found. Has the game been installed correctly?"
         except Exception as exc:  # noqa: BLE001
