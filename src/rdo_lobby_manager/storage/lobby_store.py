@@ -176,12 +176,14 @@ class LobbyStore:
         # data we treat that as corruption rather than a validation error
         # to make the recovery path explicit.
         try:
+            max_players = int(data.get("max_players", 1))
             return Lobby(
                 name=name,
                 passphrase=plaintext,
                 created_at=created_at,
                 modified_at=modified_at,
                 notes=notes,
+                max_players=max_players,
             )
         except LobbyError as exc:
             raise LobbyStoreCorruptError(f"{path}: stored lobby is invalid: {exc}") from exc
@@ -296,6 +298,7 @@ class LobbyStore:
             "created_at": lobby.created_at.isoformat(),
             "modified_at": lobby.modified_at.isoformat(),
             "notes": lobby.notes,
+            "max_players": lobby.max_players,
         }
         text = json.dumps(payload, indent=2, ensure_ascii=False)
         atomic_write_text(path, text + "\n", encoding="utf-8", newline="\n")
