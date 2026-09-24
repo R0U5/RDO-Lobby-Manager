@@ -9,6 +9,16 @@ all known bugs from the decompiled original eliminated by construction.
 
 ---
 
+## Origins
+
+This is v2, a from-scratch Python rewrite of the original **RDO Lobby Manager** by
+**Faidh** (https://www.nexusmods.com/reddeadredemption2/mods/772), which managed RDO
+private-lobby configurations by editing the game's `startup.meta`. The original tool was
+released on Nexus Mods in 2021; its approach (passcode in `startup.meta` + lobby management)
+inspired this rewrite. All 23 documented bugs in the original (plaintext passphrase storage,
+partial-write corruption, CRLF/LF mismatches, etc.) are eliminated by construction in v2.
+Credit to Faidh for the original tool and its community.
+
 ## Features
 
 - **Per-lobby encrypted storage.** Passphrases are Fernet-encrypted at rest
@@ -69,7 +79,7 @@ To go back to public matchmaking: **Lobby → Go Public (Restore Default)**.
 
 ```sh
 pip install -e ".[dev]"
-pytest                    # 264 tests
+
 ruff check src/           # lint
 ruff format src/          # format
 ```
@@ -96,8 +106,8 @@ src/rdo_lobby_manager/
 The original Qt6 tool had 23 documented bugs (B1–B23): overwriting backups,
 plaintext passphrases, partial-write corruption on Ctrl+C, CRLF/LF mismatches,
 Windows-reserved filenames accepted, etc. **All 23 are eliminated by
-construction in v2.** The bug inventory lives in the decompilation notes
-captured during the v2 design phase; see `docs/` (forthcoming).
+construction in v2. The original tool's bug inventory was captured during the
+v2 design phase and drove the rewrite's correctness guarantees.
 
 ## License
 
