@@ -44,9 +44,9 @@ build = [
 rdo-lobby-manager = "rdo_lobby_manager.__main__:main"
 
 [project.urls]
-Homepage = "https://github.com/R0U5"
-Repository = "https://github.com/R0U5/RDO-Lobby-Manager"
-Issues = "https://github.com/R0U5/RDO-Lobby-Manager/issues"
+Homepage = "https://github.com/R0U5/rdo-lobby-manager"
+Repository = "https://github.com/R0U5/rdo-lobby-manager"
+Issues = "https://github.com/R0U5/rdo-lobby-manager/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
