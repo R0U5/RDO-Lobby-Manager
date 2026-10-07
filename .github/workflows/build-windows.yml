@@ -84,7 +84,7 @@ jobs:
           # & does not reliably populate $LASTEXITCODE. Start-Process -Wait
           # -PassThru gives us the real exit code.
           $proc = Start-Process -FilePath .\dist\RdoLobbyManager.exe `
-            -ArgumentList '--selftest', '--out', $tempOut -Wait -PassThru
+            -ArgumentList "--selftest --out `"$tempOut`"" -Wait -PassThru
 
           if ($proc.ExitCode -ne 0) {
             throw "Smoke-test failed with exit code $($proc.ExitCode)"

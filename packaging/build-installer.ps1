@@ -232,7 +232,7 @@ function Run-SelfTest {
     # The exe is a GUI-subsystem binary (console=False); invoking it with &
     # does not reliably populate $LASTEXITCODE. Start-Process -Wait -PassThru
     # gives us the real exit code.
-    $proc = Start-Process -FilePath $ExePath -ArgumentList '--selftest', '--out', $tempOut -Wait -PassThru
+    $proc = Start-Process -FilePath $ExePath -ArgumentList "--selftest --out `"$tempOut`"" -Wait -PassThru
     if ($proc.ExitCode -ne 0) {
         throw "Self-test failed with exit code $($proc.ExitCode)"
     }
