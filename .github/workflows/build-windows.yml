@@ -31,6 +31,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
+          # [build] includes PyInstaller and Pillow (asset generation).
           python -m pip install -e ".[build]"
 
       - name: Install dev dependencies for tests
@@ -38,11 +39,35 @@ jobs:
         run: |
           python -m pip install -e ".[dev]"
 
+      - name: Compute version from tag
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF -replace '^refs/tags/v', ''
+          } else {
+            $version = '${{ inputs.version }}'
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Building version $version"
+
       - name: Run installer guard tests
         shell: pwsh
         run: |
-          python -m pytest tests/test_installer.py -q
+          # Override the repo addopts: the default enforces 85% coverage of
+          # rdo_lobby_manager, which installer-only tests do not exercise.
+          python -m pytest tests/test_installer.py -q -o addopts=""
         # These tests verify the installer contract (static checks, no downloads, etc.)
+
+      - name: Generate version metadata
+        shell: pwsh
+        run: |
+          python packaging/make_version_info.py ${{ steps.version.outputs.version }}
+
+      - name: Generate installer assets
+        shell: pwsh
+        run: |
+          python packaging/make_assets.py
 
       - name: Build single-file exe with PyInstaller
         shell: pwsh
@@ -53,13 +78,18 @@ jobs:
         shell: pwsh
         run: |
           $tempOut = Join-Path $env:TEMP 'rdo-lobby-manager-smoke-test.txt'
-          $result = & .\dist\RdoLobbyManager.exe --selftest --out $tempOut
-          $exitCode = $LASTEXITCODE
-          
-          if ($exitCode -ne 0) {
-            throw "Smoke-test failed with exit code $exitCode"
+          if (Test-Path $tempOut) { Remove-Item $tempOut -Force }
+
+          # The exe is a GUI-subsystem binary (console=False); invoking it with
+          # & does not reliably populate $LASTEXITCODE. Start-Process -Wait
+          # -PassThru gives us the real exit code.
+          $proc = Start-Process -FilePath .\dist\RdoLobbyManager.exe `
+            -ArgumentList '--selftest', '--out', $tempOut -Wait -PassThru
+
+          if ($proc.ExitCode -ne 0) {
+            throw "Smoke-test failed with exit code $($proc.ExitCode)"
           }
-          
+
           if (Test-Path $tempOut) {
             $output = Get-Content $tempOut -Raw
             Write-Host "Smoke-test output: $output"
@@ -70,16 +100,6 @@ jobs:
         # --selftest must exit 0 with all imports resolved. If it exits
         # non-zero, fail the build -- the user would get a confusing
         # import error on first launch.
-
-      - name: Compute version from tag
-        id: version
-        shell: pwsh
-        run: |
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
-          else
-            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
-          fi
 
       - name: Build Inno Setup installer
         uses: Minionguyjpro/Inno-Setup-Action@1.2.2
