@@ -318,11 +318,10 @@ function Sign-Installer {
     
     Write-Log "Signing installer with Authenticode..."
     
-    # Check if signtool is available
+    # -Sign was requested, so a silent unsigned build is a failed build.
     $signtool = Get-Command signtool -ErrorAction SilentlyContinue
     if (-not $signtool) {
-        Write-Log "Warning: signtool not found, skipping signing"
-        return
+        throw "Signing requested (-Sign) but signtool was not found on PATH. Install the Windows SDK or build without -Sign."
     }
     
     # Look for a code-signing certificate in the user and machine stores.
@@ -339,8 +338,7 @@ function Sign-Installer {
     }
 
     if ($codeSigningCerts.Count -eq 0) {
-        Write-Log "Warning: No code signing certificate found, skipping signing"
-        return
+        throw "Signing requested (-Sign) but no code signing certificate was found in the user or machine store. Install a code signing certificate or build without -Sign."
     }
 
     # Sign the installer. /sha1 selects the certificate by thumbprint from the
@@ -357,10 +355,9 @@ function Sign-Installer {
     
     & signtool $signArgs
     if ($LASTEXITCODE -ne 0) {
-        Write-Log "Warning: Signing failed with exit code $LASTEXITCODE"
-    } else {
-        Write-Log "Installer signed successfully"
+        throw "Signing failed with exit code $LASTEXITCODE. The installer was built but is not signed."
     }
+    Write-Log "Installer signed successfully"
 }
 
 # ---------------------------------------------------------------------------
