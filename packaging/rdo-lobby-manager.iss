@@ -40,7 +40,9 @@ AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
 DefaultDirName={autopf}\{#MyAppShortName}
 DefaultGroupName={#MyAppName}
-OutputDir=dist
+; Paths are relative to this script's directory (packaging\), so the
+; PyInstaller output at the repo root is ..\dist.
+OutputDir=..\dist
 OutputBaseFilename=RDO-Lobby-Manager-Setup-{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
@@ -88,7 +90,7 @@ FinishedLabel=Setup has finished installing [name].%n%nRDO Lobby Manager opens i
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Shortcuts:"
 
 [Files]
-Source: "dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "{#MyAppName}.license.txt"; Flags: ignoreversion
 
