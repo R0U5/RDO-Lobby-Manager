@@ -166,114 +166,28 @@ function Generate-Assets {
     if (-not (Test-Path $assetsDir)) {
         New-Item -ItemType Directory -Path $assetsDir -Force | Out-Null
     }
-    
-    # Check if we have Python and Pillow available
-    try {
-        $python = Get-Command python -ErrorAction SilentlyContinue
-        if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
-        
-        if ($python) {
-            $result = & $python -c "import PIL; print('Pillow available')" 2>&1
-            if ($LASTEXITCODE -eq 0) {
-                Write-Log "Pillow is available, generating assets..."
-                # Run the make_assets.py script
-                $makeAssetsPath = Join-Path $script:packagingDir 'make_assets.py'
-                if (Test-Path $makeAssetsPath) {
-                    & $python $makeAssetsPath
-                    if ($LASTEXITCODE -ne 0) {
-                        Write-Log "Warning: make_assets.py failed, using fallback assets"
-                        Generate-FallbackAssets
-                    }
-                } else {
-                    Write-Log "Warning: make_assets.py not found, using fallback assets"
-                    Generate-FallbackAssets
-                }
-            } else {
-                Write-Log "Pillow not available, using fallback assets"
-                Generate-FallbackAssets
-            }
-        } else {
-            Write-Log "Python not found, using fallback assets"
-            Generate-FallbackAssets
-        }
-    } catch {
-        Write-Log "Error generating assets: $($_.Exception.Message)"
-        Write-Log "Using fallback assets"
-        Generate-FallbackAssets
-    }
-}
 
-function Generate-FallbackAssets {
-    $assetsDir = Join-Path $script:packagingDir 'assets'
-    
-    # Create a simple app.ico (1x1 pixel black)
-    $appIcoPath = Join-Path $assetsDir 'app.ico'
-    $appIcoContent = @(
-        'IIIT',  # ICO signature
-        '    ',  # Reserved
-        '   1',  # Number of images
-        '   ',  # 4 reserved bytes
-        '   ',  # Width/Height (1x1)
-        '    ',  # Color count
-        '    ',  # Reserved
-        '    ',  # Planes
-        '    ',  # Bit count
-        '    ',  # Size in bytes
-        '    ',  # Offset in bytes
-        '   ',  # Pixel data (1 black pixel)
-        '   '
-    )
-    $appIcoContent | Set-Content -LiteralPath $appIcoPath -Encoding Byte
-    
-    # Create simple wizard.bmp (1x1 pixel black)
-    $wizardBmpPath = Join-Path $assetsDir 'wizard.bmp'
-    $wizardBmpContent = @(
-        'BM',  # Signature
-        '   ',  # File size
-        '    ',  # Reserved
-        '    ',  # Reserved
-        '   ',  # Offset to pixel data
-        '   ',  # Header size
-        '   ',  # Width
-        '   ',  # Height
-        '    ',  # Planes
-        '    ',  # Bit count
-        '    ',  # Compression
-        '    ',  # Image size
-        '    ',  # X pixels per meter
-        '    ',  # Y pixels per meter
-        '    ',  # Colors used
-        '    ',  # Important colors
-        '   ',  # Pixel data (1 black pixel)
-        '   '
-    )
-    $wizardBmpContent | Set-Content -LiteralPath $wizardBmpPath -Encoding Byte
-    
-    # Create simple wizard-small.bmp (1x1 pixel black)
-    $wizardSmallBmpPath = Join-Path $assetsDir 'wizard-small.bmp'
-    $wizardSmallBmpContent = @(
-        'BM',  # Signature
-        '   ',  # File size
-        '    ',  # Reserved
-        '    ',  # Reserved
-        '   ',  # Offset to pixel data
-        '   ',  # Header size
-        '   ',  # Width
-        '   ',  # Height
-        '    ',  # Planes
-        '    ',  # Bit count
-        '    ',  # Compression
-        '    ',  # Image size
-        '    ',  # X pixels per meter
-        '    ',  # Y pixels per meter
-        '    ',  # Colors used
-        '    ',  # Important colors
-        '   ',  # Pixel data (1 black pixel)
-        '   '
-    )
-    $wizardSmallBmpContent | Set-Content -LiteralPath $wizardSmallBmpPath -Encoding Byte
-    
-    Write-Log "Generated fallback assets"
+    $python = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
+    if (-not $python) {
+        throw "Python is required to generate installer assets. Install Python and Pillow, then retry."
+    }
+
+    & $python -c "import PIL" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Pillow is required to generate installer assets. Install it with: python -m pip install Pillow"
+    }
+
+    $makeAssetsPath = Join-Path $script:packagingDir 'make_assets.py'
+    if (-not (Test-Path $makeAssetsPath)) {
+        throw "Asset generator not found at $makeAssetsPath"
+    }
+
+    Write-Log "Generating installer assets with Pillow..."
+    & $python $makeAssetsPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "make_assets.py failed with exit code $LASTEXITCODE"
+    }
 }
 
 function Build-PyInstaller {
@@ -307,17 +221,18 @@ function Run-SelfTest {
     param([string]$ExePath)
     
     Write-Log "Running self-test on the frozen executable..."
-    
+
     $tempOut = Join-Path $env:TEMP 'rdo-lobby-manager-selftest-test.txt'
-    
-    # Run the self-test with output to file
-    $result = & $ExePath --selftest --out $tempOut
-    $exitCode = $LASTEXITCODE
-    
-    if ($exitCode -ne 0) {
-        throw "Self-test failed with exit code $exitCode"
+    if (Test-Path $tempOut) { Remove-Item $tempOut -Force }
+
+    # The exe is a GUI-subsystem binary (console=False); invoking it with &
+    # does not reliably populate $LASTEXITCODE. Start-Process -Wait -PassThru
+    # gives us the real exit code.
+    $proc = Start-Process -FilePath $ExePath -ArgumentList '--selftest', '--out', $tempOut -Wait -PassThru
+    if ($proc.ExitCode -ne 0) {
+        throw "Self-test failed with exit code $($proc.ExitCode)"
     }
-    
+
     if (Test-Path $tempOut) {
         $output = Get-Content $tempOut -Raw
         Write-Log "Self-test output: $output"
@@ -325,7 +240,7 @@ function Run-SelfTest {
     } else {
         Write-Log "Warning: Self-test did not create output file"
     }
-    
+
     Write-Log "Self-test passed"
 }
 
@@ -363,23 +278,33 @@ function Sign-Installer {
         return
     }
     
-    # Check if certificate is configured
-    $certStore = Get-ChildItem Cert:
-    $codeSigningCerts = $certStore | Where-Object { $_.FriendlyName -like '*Code Signing*' -or $_.Subject -like '*R0U5*' }
-    
+    # Look for a code-signing certificate in the user and machine stores.
+    $codeSigningCerts = @()
+    foreach ($store in @('Cert:\CurrentUser\My', 'Cert:\LocalMachine\My')) {
+        if (Test-Path $store) {
+            $codeSigningCerts += Get-ChildItem $store | Where-Object {
+                $_.HasPrivateKey -and (
+                    $_.FriendlyName -like '*Code Signing*' -or
+                    $_.Subject -like '*R0U5*'
+                )
+            }
+        }
+    }
+
     if ($codeSigningCerts.Count -eq 0) {
         Write-Log "Warning: No code signing certificate found, skipping signing"
         return
     }
-    
-    # Sign the installer
+
+    # Sign the installer. /sha1 selects the certificate by thumbprint from the
+    # store; /f expects a certificate FILE, which we do not have.
     $cert = $codeSigningCerts[0]
     $signArgs = @(
         'sign',
         '/fd', 'sha256',
-        '/tr', 'http://timestamp.digicert.com',
+        '/tr', 'https://timestamp.digicert.com',
         '/td', 'sha256',
-        '/f', $cert.Thumbprint,
+        '/sha1', $cert.Thumbprint,
         $InstallerPath
     )
     
