@@ -206,6 +206,10 @@ begin
   else if CurStep = ssPostInstall then
   begin
     OutputProgressPage.SetText('Finishing up...', 100, 100);
+    { Files are extracted by now, so {app} exists. Write the auto-update
+      metadata here -- PrepareToInstall runs before extraction and the
+      write would silently fail there. }
+    WriteVersionInfoFile;
   end
   else if CurStep = ssDone then
   begin
@@ -274,16 +278,16 @@ begin
                  '  "appid": "' + '{#MyAppId}' + '"' + #13#10 +
                  '}';
   VersionInfoFile := ExpandConstant('{app}\version.json');
+  { Defensive: {app} should exist by ssPostInstall, but do not let a
+    missing directory turn the write into a silent no-op. }
+  ForceDirectories(ExpandConstant('{app}'));
   if not FileExists(VersionInfoFile) then
   begin
     SaveStringToFile(VersionInfoFile, VersionInfo, False);
   end;
 end;
 
-{ Signing-ready hooks }
-procedure PrepareToInstall(var NeedsRestart: Boolean);
-begin
-  { Signing is configured through the [Setup] SignTool directive; see the
-    commented example there. This hook only writes the version metadata. }
-  WriteVersionInfoFile;
-end;
+{ Signing is configured through the [Setup] SignTool directive; see the
+  commented example there. There is deliberately no PrepareToInstall hook:
+  WriteVersionInfoFile is called from CurStepChanged(ssPostInstall), after
+  file extraction, so {app} is guaranteed to exist. }
