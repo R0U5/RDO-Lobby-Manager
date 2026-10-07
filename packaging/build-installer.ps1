@@ -50,6 +50,8 @@ $script:root = Split-Path -Parent (Split-Path -Parent $here)
 $script:packagingDir = Join-Path $script:root 'packaging'
 $script:srcDir = Join-Path $script:root 'src'
 $script:distDir = Join-Path $script:root 'dist'
+$script:venvDir = Join-Path $script:root '.venv'
+$script:venvPy = Join-Path $script:venvDir 'Scripts\python.exe'
 
 # ---------------------------------------------------------------------------
 #  Helper functions
@@ -59,6 +61,48 @@ function Write-Log {
     param([string]$Message)
     $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     Write-Host "[$timestamp] $Message"
+}
+
+function Get-BuildPython {
+    # Prefer the build venv's interpreter once it exists. The ambient
+    # interpreter is only a bootstrap for creating the venv.
+    if (Test-Path $script:venvPy) { return $script:venvPy }
+    $ambient = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $ambient) { $ambient = Get-Command python3 -ErrorAction SilentlyContinue }
+    if ($ambient) { return $ambient.Source }
+    return $null
+}
+
+function Initialize-BuildVenv {
+    # The build has to be a self-sufficient one-command build: create (or
+    # reuse) a .venv beside pyproject.toml and install the package plus its
+    # [build] extra -- PyInstaller, Pillow -- into it. Depending on whatever
+    # happened to be on the ambient PATH is what let a stale or missing
+    # PyInstaller through.
+    if (-not (Test-Path $script:venvPy)) {
+        $ambient = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $ambient) { $ambient = Get-Command python3 -ErrorAction SilentlyContinue }
+        if (-not $ambient) {
+            throw "Python 3.12+ is required to create the build venv but was not found on PATH."
+        }
+        Write-Log "Creating build virtual environment at $script:venvDir"
+        & $ambient.Source -m venv $script:venvDir
+        if ($LASTEXITCODE -ne 0) { throw "venv creation failed (exit $LASTEXITCODE)" }
+    } else {
+        Write-Log "Reusing existing build virtual environment at $script:venvDir"
+    }
+
+    Write-Log "Upgrading pip in the build venv..."
+    & $script:venvPy -m pip install --upgrade pip --quiet
+    if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed (exit $LASTEXITCODE)" }
+
+    # The editable target may contain spaces, so keep it as one argument.
+    $editableTarget = $script:root + '[build]'
+    Write-Log "Installing rdo-lobby-manager[build] (editable) into the build venv..."
+    & $script:venvPy -m pip install -e $editableTarget --quiet
+    if ($LASTEXITCODE -ne 0) {
+        throw "pip install -e `"$editableTarget`" failed (exit $LASTEXITCODE)"
+    }
 }
 
 function Get-VersionFromPyproject {
@@ -141,9 +185,8 @@ function Generate-VersionInfoFromScript {
     if (Test-Path $makeVersionInfoPath) {
         Write-Log "Generating version_info.txt using make_version_info.py..."
         
-        # Run the Python script
-        $python = Get-Command python -ErrorAction SilentlyContinue
-        if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
+        # Run the Python script with the build venv interpreter.
+        $python = Get-BuildPython
         
         if ($python) {
             & $python $makeVersionInfoPath $Version
@@ -167,8 +210,7 @@ function Generate-Assets {
         New-Item -ItemType Directory -Path $assetsDir -Force | Out-Null
     }
 
-    $python = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
+    $python = Get-BuildPython
     if (-not $python) {
         throw "Python is required to generate installer assets. Install Python and Pillow, then retry."
     }
@@ -209,7 +251,8 @@ function Build-PyInstaller {
         '--workpath', (Join-Path $script:root 'build')
     )
     
-    & pyinstaller $pyinstallerArgs
+    # Run the venv's PyInstaller so a stale global install cannot build the exe.
+    & $script:venvPy -m PyInstaller $pyinstallerArgs
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller build failed with exit code $LASTEXITCODE"
     }
@@ -334,7 +377,16 @@ try {
     } else {
         Write-Log "Using specified version: $Version"
     }
-    
+
+    # The version is interpolated into file names and an Inno /D define;
+    # constrain it before it reaches either.
+    if ($Version -notmatch '^[0-9A-Za-z.\-]+$') {
+        throw "Invalid version '$Version': only letters, digits, dots, and hyphens are allowed."
+    }
+
+    # Self-sufficient build: create/reuse .venv and install [build] into it.
+    Initialize-BuildVenv
+
     # Ensure dist directory exists
     if (-not (Test-Path $script:distDir)) {
         New-Item -ItemType Directory -Path $script:distDir -Force | Out-Null
