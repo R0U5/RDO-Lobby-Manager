@@ -198,11 +198,15 @@ function Build-PyInstaller {
     
     Write-Log "Building PyInstaller executable..."
     
-    # Run PyInstaller
+    # Run PyInstaller. --distpath/--workpath are pinned to the repo root so
+    # the output lands where the .iss and the rest of this script expect it,
+    # regardless of the caller's current directory.
     $pyinstallerArgs = @(
         $specPath,
         '--noconfirm',
-        '--clean'
+        '--clean',
+        '--distpath', $script:distDir,
+        '--workpath', (Join-Path $script:root 'build')
     )
     
     & pyinstaller $pyinstallerArgs
