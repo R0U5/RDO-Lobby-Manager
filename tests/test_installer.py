@@ -229,6 +229,80 @@ def test_build_script_exists():
     assert "Generate-FallbackAssets" not in content, "Corrupt fallback asset writer still present"
 
 
+def test_build_script_is_self_sufficient():
+    """The build script creates a venv and installs [build] itself (brief #4)."""
+    content = _read(PACKAGING_DIR / "build-installer.ps1")
+
+    assert "-m venv" in content, "Build script must create its own venv"
+    assert ".venv" in content, "Build script must target a .venv beside pyproject.toml"
+    assert "pip install -e" in content, "Build script must pip install the project"
+    assert "[build]" in content, "Build script must install the [build] extra"
+    assert "pip install --upgrade pip" in content, "Build script must upgrade pip first"
+
+    # Version is constrained before it reaches paths / the Inno define (H1).
+    assert "-notmatch" in content, "Build script must validate the version"
+    assert "[0-9A-Za-z" in content, "Missing the version validation character class"
+
+
+def test_sign_request_fails_fast():
+    """-Sign must fail the build when no signtool/cert is available (F3)."""
+    content = _read(PACKAGING_DIR / "build-installer.ps1")
+
+    assert "Signing requested (-Sign) but signtool was not found" in content, (
+        "Missing signtool fail-fast"
+    )
+    assert "Signing requested (-Sign) but no code signing certificate was found" in content, (
+        "Missing certificate fail-fast"
+    )
+    assert "skipping signing" not in content, "Signing must not silently skip when requested"
+
+
+def test_workflow_version_input_is_validated():
+    """The dispatch version reaches pwsh via env and is regex-validated (H1)."""
+    content = _read(WORKFLOW_PATH)
+
+    assert "INPUT_VERSION: ${{ inputs.version }}" in content, (
+        "inputs.version must be passed through env, not interpolated into the script"
+    )
+    assert "'${{ inputs.version }}'" not in content, (
+        "inputs.version is still interpolated directly into PowerShell"
+    )
+    assert "$env:INPUT_VERSION" in content, "Version step must read $env:INPUT_VERSION"
+    assert "-notmatch" in content, "Version step must regex-validate the version"
+    assert "[0-9A-Za-z" in content, "Missing the version validation character class"
+
+
+def test_third_party_actions_pinned_to_sha():
+    """The third-party Inno action is pinned to a full commit SHA (H2)."""
+    content = _read(WORKFLOW_PATH)
+
+    assert re.search(r"Minionguyjpro/Inno-Setup-Action@[0-9a-f]{40}\b", content), (
+        "Inno Setup action must be pinned to a 40-char commit SHA"
+    )
+    assert "v1.2.2" in content, "Keep a comment naming the pinned version"
+
+
+def test_iss_version_json_written_post_install():
+    """version.json is written after file extraction, not in PrepareToInstall (F2)."""
+    content = _read(PACKAGING_DIR / "rdo-lobby-manager.iss")
+
+    assert "WriteVersionInfoFile" in content, "Missing WriteVersionInfoFile"
+
+    post_install = content.find("ssPostInstall")
+    assert post_install != -1, "Missing ssPostInstall branch"
+    assert content.find("WriteVersionInfoFile", post_install) != -1, (
+        "WriteVersionInfoFile must be called from the ssPostInstall step"
+    )
+    assert "ForceDirectories(ExpandConstant('{app}'))" in content, (
+        "WriteVersionInfoFile must ForceDirectories({app}) before writing"
+    )
+
+    # The old write site ran before extraction; the hook must be gone entirely.
+    assert "procedure PrepareToInstall" not in content, (
+        "PrepareToInstall runs before file extraction and cannot write version.json"
+    )
+
+
 def test_assets_script_exists():
     """make_assets.py exists and fails loudly without Pillow."""
     assets_script_path = PACKAGING_DIR / "make_assets.py"
