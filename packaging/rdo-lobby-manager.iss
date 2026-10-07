@@ -208,7 +208,7 @@ begin
   begin
     OutputProgressPage.SetText('Finishing up...', '');
     OutputProgressPage.SetProgress(100, 100);
-    { Files are extracted by now, so {app} exists. Write the auto-update
+    { Files are extracted by now, so the app directory exists. Write the auto-update
       metadata here -- PrepareToInstall runs before extraction and the
       write would silently fail there. }
     WriteVersionInfoFile;
@@ -283,7 +283,7 @@ begin
                  '  "appid": "' + '{#MyAppId}' + '"' + #13#10 +
                  '}';
   VersionInfoFile := ExpandConstant('{app}\version.json');
-  { Defensive: {app} should exist by ssPostInstall, but do not let a
+  { Defensive: the app directory should exist by ssPostInstall, but do not let a
     missing directory turn the write into a silent no-op. }
   ForceDirectories(ExpandConstant('{app}'));
   if not FileExists(VersionInfoFile) then
@@ -295,4 +295,4 @@ end;
 { Signing is configured through the [Setup] SignTool directive; see the
   commented example there. There is deliberately no PrepareToInstall hook:
   WriteVersionInfoFile is called from CurStepChanged(ssPostInstall), after
-  file extraction, so {app} is guaranteed to exist. }
+  file extraction, so the app directory is guaranteed to exist. }
