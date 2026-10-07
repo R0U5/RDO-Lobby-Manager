@@ -42,11 +42,21 @@ jobs:
       - name: Compute version from tag
         id: version
         shell: pwsh
+        # Pass the dispatch input through the environment rather than
+        # interpolating it into the script body, so a crafted value cannot
+        # break out of the string and run arbitrary PowerShell.
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $version = $env:GITHUB_REF -replace '^refs/tags/v', ''
           } else {
-            $version = '${{ inputs.version }}'
+            $version = $env:INPUT_VERSION
+          }
+          # The version reaches file names and an Inno /D define; refuse
+          # anything outside characters those can safely carry.
+          if ($version -notmatch '^[0-9A-Za-z.\-]+$') {
+            throw "Refusing to build: version '$version' contains characters outside [0-9A-Za-z.-]"
           }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Building version $version"
@@ -102,7 +112,8 @@ jobs:
         # import error on first launch.
 
       - name: Build Inno Setup installer
-        uses: Minionguyjpro/Inno-Setup-Action@1.2.2
+        # Pinned to the v1.2.2 commit (tags are mutable; a full SHA is not).
+        uses: Minionguyjpro/Inno-Setup-Action@b8e8eb5936437c243592fda645c96dfc6488c275 # v1.2.2
         with:
           path: packaging/rdo-lobby-manager.iss
           arguments: /DMyAppVersion=${{ steps.version.outputs.version }}
