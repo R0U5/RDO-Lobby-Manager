@@ -57,13 +57,20 @@ Download the **RDO-Lobby-Manager-Setup-<ver>.exe** installer from the Releases p
 
 The installer:
 
-- Creates a clean installation in `C:\Program Files\RDO Lobby Manager` (or `%APPDATA%\\RDO Lobby Manager` on Windows 10/11)
+- Creates a clean per-user installation in `%LOCALAPPDATA%\Programs\RDO Lobby Manager`
+  (the setup script sets `PrivilegesRequired=lowest` and `DefaultDirName={autopf}`, so
+  Inno resolves `{autopf}` to `{localappdata}\Programs` and never requests administrator)
 - Registers a Start Menu shortcut and Desktop icon
 - Includes a real uninstaller in Add or Remove Programs
-- Stores all lobby data under your Windows user profile (no cloud upload)
+- Stores all lobby data under `%APPDATA%\RDOLobbyManager` (no cloud upload)
 - Backs up the original `startup.meta` before the first lobby is applied
 
+The wizard's RDR2-folder page is **informational for now**: the path you pick is not yet
+consumed by anything at install time. The app can be pointed at the folder later from
+**File → Set RDR2 Directory...**, so it is safe to leave the page blank.
+
 To uninstall: open **Settings → Apps & features**, find **RDO Lobby Manager**, and click **Uninstall**.
+Lobby data under `%APPDATA%\RDOLobbyManager` is left in place.
 
 ### From Source (Advanced)
 
@@ -105,6 +112,16 @@ ruff check src/           # lint
 ruff format src/          # format
 ```
 
+The installer guard tests are static checks and do not exercise the application,
+so run them with the repository's coverage addopts disabled:
+
+```sh
+python -m pytest tests/test_installer.py -q -o addopts=""
+```
+
+Without `-o addopts=""` the default `--cov-fail-under=85` fails, because these tests
+never import `rdo_lobby_manager` and so cannot contribute app coverage.
+
 ## Code Signing (Maintainers)
 
 The installer is configured for Authenticode signing. To sign the installer:
@@ -118,7 +135,8 @@ packaging\build-installer.ps1 -Sign
 ```
 
 The signing process uses `signtool` with SHA256 and a timestamp from Digicert.
-If no code signing certificate is found, the build will continue without signing.
+`-Sign` fails the build (exit 1) if `signtool` is missing, no suitable certificate is in the
+user or machine store, or signing errors — it never silently produces an unsigned installer.
 
 ## CI Build
 
@@ -130,6 +148,12 @@ The installer is built automatically on every tag push via GitHub Actions:
 - Attaches the installer to the release (on tag push)
 
 The build script respects the project's cost constraints and uses free-tier APIs where possible.
+
+**Maintainer note — version validation.** Both the workflow and `packaging/build-installer.ps1`
+reject any version outside `^[0-9A-Za-z.\-]+$` before it is used in a file name or an Inno
+`/DMyAppVersion=` define. A `workflow_dispatch` version arrives via the `INPUT_VERSION`
+environment variable rather than being interpolated into PowerShell, so a crafted value cannot
+inject commands or path separators.
 
 ## Architecture
 
