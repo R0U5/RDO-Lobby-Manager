@@ -171,6 +171,30 @@ begin
     'Please wait while Setup installs the application.');
 end;
 
+{ Auto-update metadata }
+procedure WriteVersionInfoFile;
+var
+  VersionInfo: String;
+  VersionInfoFile: String;
+  Timestamp: String;
+begin
+  Timestamp := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':');
+  VersionInfo := '{' + #13#10 +
+                 '  "app": "rdo-lobby-manager",' + #13#10 +
+                 '  "version": "' + '{#MyAppVersion}' + '",' + #13#10 +
+                 '  "installed": "' + Timestamp + '",' + #13#10 +
+                 '  "appid": "' + '{#MyAppId}' + '"' + #13#10 +
+                 '}';
+  VersionInfoFile := ExpandConstant('{app}\version.json');
+  { Defensive: the app directory should exist by ssPostInstall, but do not let a
+    missing directory turn the write into a silent no-op. }
+  ForceDirectories(ExpandConstant('{app}'));
+  if not FileExists(VersionInfoFile) then
+  begin
+    SaveStringToFile(VersionInfoFile, VersionInfo, False);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   OutFile: String;
@@ -265,30 +289,6 @@ begin
            'Pick the RDR2 folder -- the one containing RDR2.exe -- or ' +
            'clear the box to skip this step.', mbError, MB_OK);
     Result := False;
-  end;
-end;
-
-{ Auto-update metadata }
-procedure WriteVersionInfoFile;
-var
-  VersionInfo: String;
-  VersionInfoFile: String;
-  Timestamp: String;
-begin
-  Timestamp := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':');
-  VersionInfo := '{' + #13#10 +
-                 '  "app": "rdo-lobby-manager",' + #13#10 +
-                 '  "version": "' + '{#MyAppVersion}' + '",' + #13#10 +
-                 '  "installed": "' + Timestamp + '",' + #13#10 +
-                 '  "appid": "' + '{#MyAppId}' + '"' + #13#10 +
-                 '}';
-  VersionInfoFile := ExpandConstant('{app}\version.json');
-  { Defensive: the app directory should exist by ssPostInstall, but do not let a
-    missing directory turn the write into a silent no-op. }
-  ForceDirectories(ExpandConstant('{app}'));
-  if not FileExists(VersionInfoFile) then
-  begin
-    SaveStringToFile(VersionInfoFile, VersionInfo, False);
   end;
 end;
 
