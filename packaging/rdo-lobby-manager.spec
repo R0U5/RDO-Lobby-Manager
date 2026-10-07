@@ -12,7 +12,13 @@
 #
 # CI does both in .github/workflows/build-windows.yml.
 
-from PyInstaller.utils.hooks import collect_submodules, collect_data_files
+import os
+
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+# SPECPATH is injected by PyInstaller and points at the directory holding this
+# spec, so every path below resolves no matter what the current directory is.
+spec_dir = SPECPATH  # noqa: F821 -- provided by PyInstaller at build time
 
 # CustomTkinter's runtime resolution scans these from the package directory.
 # PyInstaller's static analysis ignores non-Python files, so we add them.
@@ -38,8 +44,8 @@ hiddenimports = (
 )
 
 a = Analysis(
-    ["launcher.py"],
-    pathex=["../src"],
+    [os.path.join(spec_dir, "launcher.py")],
+    pathex=[os.path.join(spec_dir, "..", "src")],
     binaries=crypto_binaries,
     datas=datas,
     hiddenimports=hiddenimports,
@@ -63,6 +69,6 @@ exe = EXE(
     upx=False,
     # Build as a windowed application with no console window.
     console=False,
-    icon="assets/app.ico",
-    version="version_info.txt",
+    icon=os.path.join(spec_dir, "assets", "app.ico"),
+    version=os.path.join(spec_dir, "version_info.txt"),
 )
