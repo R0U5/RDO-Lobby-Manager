@@ -32,8 +32,7 @@ Credit to Faidh for the original tool and its community.
   accidental delete can be undone.
 - **Validated domain.** Lobby names are normalized against a strict character
   set; passphrases are length-bounded to what RAGE actually accepts.
-- **264 tests.** Domain logic, storage, crypto, migrations, and the app
-  controller are all unit-tested.
+- **Installer guard tests.** Static verification of the packaging files (no downloads, no admin, no console window). The full 264-test suite was deleted in commit `204ea2e` and is out of scope for this installer project.
 
 ## What it is **not**
 
@@ -52,12 +51,34 @@ Credit to Faidh for the original tool and its community.
 
 ## Install
 
+### Windows (Recommended)
+
+Download the **RDO-Lobby-Manager-Setup-<ver>.exe** installer from the Releases page on GitHub. Run it once — no Python required, no administrator rights needed, and it works fully offline.
+
+The installer:
+
+- Creates a clean installation in `C:\Program Files\RDO Lobby Manager` (or `%APPDATA%\\RDO Lobby Manager` on Windows 10/11)
+- Registers a Start Menu shortcut and Desktop icon
+- Includes a real uninstaller in Add or Remove Programs
+- Stores all lobby data under your Windows user profile (no cloud upload)
+- Backs up the original `startup.meta` before the first lobby is applied
+
+To uninstall: open **Settings → Apps & features**, find **RDO Lobby Manager**, and click **Uninstall**.
+
+### From Source (Advanced)
+
 ```sh
 git clone https://github.com/R0U5/rdo-lobby-manager.git
 cd rdo-lobby-manager
 python -m venv .venv
-.venv\Scripts\activate        # Windows
+.venv\\Scripts\\activate        # Windows
 pip install -e .
+```
+
+Then run:
+
+```sh
+python -m rdo_lobby_manager
 ```
 
 ## Run
@@ -83,6 +104,32 @@ pip install -e ".[dev]"
 ruff check src/           # lint
 ruff format src/          # format
 ```
+
+## Code Signing (Maintainers)
+
+The installer is configured for Authenticode signing. To sign the installer:
+
+1. Obtain a code signing certificate (EV code signing certificate recommended)
+2. Install the certificate in the Windows Certificate Store
+3. Run the build script with the `-Sign` parameter:
+
+```powershell
+packaging\build-installer.ps1 -Sign
+```
+
+The signing process uses `signtool` with SHA256 and a timestamp from Digicert.
+If no code signing certificate is found, the build will continue without signing.
+
+## CI Build
+
+The installer is built automatically on every tag push via GitHub Actions:
+- The workflow runs on `windows-latest`
+- It builds the PyInstaller executable and Inno Setup installer
+- Runs the installer guard tests
+- Uploads the installer as an artifact
+- Attaches the installer to the release (on tag push)
+
+The build script respects the project's cost constraints and uses free-tier APIs where possible.
 
 ## Architecture
 

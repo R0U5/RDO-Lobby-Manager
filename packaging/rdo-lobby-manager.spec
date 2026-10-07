@@ -61,10 +61,8 @@ exe = EXE(
     debug=False,
     strip=False,
     upx=False,
-    # Keep the console: the Inno Setup wizard runs the exe with
-    # --detect-install and parses stdout, and a silent failure on a
-    # hobby tool is worse than a visible one for the audience this is
-    # for. The GUI itself does not write to the console.
-    console=True,
-    icon=None,
+    # Build as a windowed application with no console window.
+    console=False,
+    icon="assets/app.ico",
+    version="version_info.txt",
 )

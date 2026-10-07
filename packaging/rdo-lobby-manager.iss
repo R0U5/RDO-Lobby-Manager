@@ -51,14 +51,25 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 ; manager is unnecessary, and a UAC prompt on a hobby tool reads as a
 ; warning sign -- so it installs per-user and never elevates.
 PrivilegesRequired=lowest
-; Both are false so the wizard reads as one straight line: welcome, RDR2
-; path, options, install, finish. A page that only says "click Next" is a
+; Both are false so the wizard reads as one straight line: welcome, license, RDR2
+; path, options, tasks, install, finish. A page that only says "click Next" is a
 ; page the user has to read to discover it says nothing.
 DisableProgramGroupPage=yes
 DisableReadyPage=no
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 SetupLogging=yes
+
+; License page
+LicenseFile={#MyAppName}.license.txt
+LicenseTextFile={#MyAppName}.license.txt
+LicenseSilent=yes
+LicenseWarning=no
+
+; Branded visuals
+WizardImageFile=assets\wizard.bmp
+WizardSmallImageFile=assets\wizard-small.bmp
+SetupIconFile=assets\app.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -74,6 +85,7 @@ Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription
 [Files]
 Source: "dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "{#MyAppName}.license.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -105,20 +117,22 @@ var
   Rdo2Path: String;
 
 function GetBestGuess(Path: String): String;
-{ Run the frozen exe with --detect-install and return line 1 (best
+{ Run the frozen exe with --detect-install --out and return line 1 (best
   guess). Stderr/extra lines are ignored. Returns '' if nothing found. }
 var
   ResultCode: Integer;
   Lines: TArrayOfString;
   S: String;
+  OutFile: String;
 begin
   Result := '';
   if not FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then Exit;
+  OutFile := ExpandConstant('{tmp}\detect-install.out');
   if not Exec(ExpandConstant('{app}\{#MyAppExeName}'),
-              '--detect-install', '', SW_HIDE,
+              '--detect-install --out "' + OutFile + '"', '', SW_HIDE,
               ewWaitUntilTerminated, ResultCode) then Exit;
   if ResultCode <> 0 then Exit;
-  if LoadStringsFromFile(ExpandConstant('{tmp}\detect-install.out'), Lines) then
+  if LoadStringsFromFile(OutFile, Lines) then
   begin
     if GetArrayLength(Lines) > 0 then
     begin
@@ -143,33 +157,38 @@ begin
   GameDirPage.Add('RDR2 folder (the one containing RDR2.exe):');
 end;
 
-{ The detect-install call above went to a console that Inno Setup cannot
-  capture directly. Redirect the exe's stdout to a temp file by invoking
-  it via cmd /c. }
-function ExecCaptureStdout(Filename, Params: String): String;
+{ Staged progress page }
 var
-  Buf: AnsiString;
-  Len, Read: Cardinal;
-  Tmp: String;
+  OutputProgressPage: TOutputProgressWizardPage;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Detected: String;
+  OutFile: String;
+  Lines: TArrayOfString;
+  S: String;
+  ResultCode: Integer;
 begin
-  Result := '';
-  Tmp := ExpandConstant('{tmp}\detect-install.out');
-  if not Exec(Filename, Params + ' > "' + Tmp + '" 2>&1', '', SW_HIDE,
-              ewWaitUntilTerminated, Len) then Exit;
-  if not FileExists(Tmp) then Exit;
-  Buf := '';
-  with TFileStream.Create(Tmp, fmOpenRead or fmShareDenyNone) do
-  try
-    Len := Size;
-    if Len > 65536 then Len := 65536;
-    SetLength(Buf, Len);
-    Seek(0, soBeginning);
-    Read := Read(Buf[1], Len);
-  finally
-    Free;
+  if CurStep <> ssInstall then Exit;
+  if GameDirPage.Values[0] <> '' then Exit;
+
+  { Files have been copied by now. Run the detect-install probe. }
+  OutFile := ExpandConstant('{tmp}\detect-install.out');
+  if not Exec(ExpandConstant('{app}\{#MyAppExeName}'),
+              '--detect-install --out "' + OutFile + '"', '', SW_HIDE,
+              ewWaitUntilTerminated, ResultCode) then Exit;
+  if ResultCode <> 0 then Exit;
+  if LoadStringsFromFile(OutFile, Lines) then
+  begin
+    if GetArrayLength(Lines) > 0 then
+    begin
+      S := Trim(Lines[0]);
+      if S <> '' then GameDirPage.Values[0] := S;
+    end;
   end;
-  Result := Buf;
 end;
+
+
 
 procedure CurPageChanged(CurPageID: Integer);
 var
@@ -183,18 +202,6 @@ begin
     Files have been copied. On a clean install the file is present
     because Files runs in ssInstall step but the page shows earlier;
     so the real hook for filling the guess is CurStepChanged. }
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  Detected: String;
-begin
-  if CurStep <> ssInstall then Exit;
-  if GameDirPage.Values[0] <> '' then Exit;
-
-  { Files have been copied by now. Run the detect-install probe. }
-  Detected := GetBestGuess('');
-  if Detected <> '' then GameDirPage.Values[0] := Detected;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -216,4 +223,36 @@ begin
            'clear the box to skip this step.', mbError, MB_OK);
     Result := False;
   end;
+end;
+
+{ Auto-update metadata }
+procedure WriteVersionInfoFile;
+var
+  VersionInfo: String;
+  VersionInfoFile: String;
+begin
+  VersionInfo := '{' + #13 +
+                 '  "app": "rdo-lobby-manager",' + #13 +
+                 '  "version": "' + {#MyAppVersion} + '",' + #13 +
+                 '  "installed": "' + FormatDateTime('yyyy-MM-ddTHH:mm:ssZ', dtLocal) + '",' + #13 +
+                 '  "appid": "' + {#AppId} + '"' + #13 +
+                 '}';
+  VersionInfoFile := ExpandConstant('{app}\version.json');
+  if not FileExists(VersionInfoFile) then
+  begin
+    with TFileStream.Create(VersionInfoFile, fmCreate or fmOpenWrite) do
+    try
+      Write(VersionInfo);
+    finally
+      Free;
+    end;
+  end;
+end;
+
+{ Signing-ready hooks }
+procedure PrepareToInstall(var NeedsRestart: Boolean);
+begin
+  // Add your signing logic here if needed
+  // Example: SignTool=...
+  WriteVersionInfoFile;
 end;
