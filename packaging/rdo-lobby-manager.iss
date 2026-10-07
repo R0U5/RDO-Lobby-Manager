@@ -171,6 +171,30 @@ begin
     'Please wait while Setup installs the application.');
 end;
 
+{ Auto-update metadata }
+procedure WriteVersionInfoFile;
+var
+  VersionInfo: String;
+  VersionInfoFile: String;
+  Timestamp: String;
+begin
+  Timestamp := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':');
+  VersionInfo := '{' + #13#10 +
+                 '  "app": "rdo-lobby-manager",' + #13#10 +
+                 '  "version": "' + '{#MyAppVersion}' + '",' + #13#10 +
+                 '  "installed": "' + Timestamp + '",' + #13#10 +
+                 '  "appid": "' + '{#MyAppId}' + '"' + #13#10 +
+                 '}';
+  VersionInfoFile := ExpandConstant('{app}\version.json');
+  { Defensive: the app directory should exist by ssPostInstall, but do not let a
+    missing directory turn the write into a silent no-op. }
+  ForceDirectories(ExpandConstant('{app}'));
+  if not FileExists(VersionInfoFile) then
+  begin
+    SaveStringToFile(VersionInfoFile, VersionInfo, False);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   OutFile: String;
@@ -181,7 +205,8 @@ begin
   if CurStep = ssInstall then
   begin
     OutputProgressPage.Show;
-    OutputProgressPage.SetText('Preparing...', 0, 100);
+    OutputProgressPage.SetText('Preparing...', '');
+    OutputProgressPage.SetProgress(0, 100);
 
     { Files have been copied by now. Run the detect-install probe unless
       the user already typed a path. }
@@ -205,8 +230,9 @@ begin
   end
   else if CurStep = ssPostInstall then
   begin
-    OutputProgressPage.SetText('Finishing up...', 100, 100);
-    { Files are extracted by now, so {app} exists. Write the auto-update
+    OutputProgressPage.SetText('Finishing up...', '');
+    OutputProgressPage.SetProgress(100, 100);
+    { Files are extracted by now, so the app directory exists. Write the auto-update
       metadata here -- PrepareToInstall runs before extraction and the
       write would silently fail there. }
     WriteVersionInfoFile;
@@ -220,20 +246,23 @@ end;
 procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
 var
   Pct: Integer;
+  Stage: String;
 begin
   if OutputProgressPage = nil then Exit;
   if MaxProgress <= 0 then Exit;
   Pct := (CurProgress * 100) div MaxProgress;
   if Pct < 10 then
-    OutputProgressPage.SetText('Preparing...', Pct, 100)
+    Stage := 'Preparing...'
   else if Pct < 70 then
-    OutputProgressPage.SetText('Installing application files...', Pct, 100)
+    Stage := 'Installing application files...'
   else if Pct < 85 then
-    OutputProgressPage.SetText('Creating shortcuts...', Pct, 100)
+    Stage := 'Creating shortcuts...'
   else if Pct < 95 then
-    OutputProgressPage.SetText('Registering uninstaller...', Pct, 100)
+    Stage := 'Registering uninstaller...'
   else
-    OutputProgressPage.SetText('Finishing up...', Pct, 100);
+    Stage := 'Finishing up...';
+  OutputProgressPage.SetText(Stage, '');
+  OutputProgressPage.SetProgress(Pct, 100);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -263,31 +292,7 @@ begin
   end;
 end;
 
-{ Auto-update metadata }
-procedure WriteVersionInfoFile;
-var
-  VersionInfo: String;
-  VersionInfoFile: String;
-  Timestamp: String;
-begin
-  Timestamp := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':');
-  VersionInfo := '{' + #13#10 +
-                 '  "app": "rdo-lobby-manager",' + #13#10 +
-                 '  "version": "' + '{#MyAppVersion}' + '",' + #13#10 +
-                 '  "installed": "' + Timestamp + '",' + #13#10 +
-                 '  "appid": "' + '{#MyAppId}' + '"' + #13#10 +
-                 '}';
-  VersionInfoFile := ExpandConstant('{app}\version.json');
-  { Defensive: {app} should exist by ssPostInstall, but do not let a
-    missing directory turn the write into a silent no-op. }
-  ForceDirectories(ExpandConstant('{app}'));
-  if not FileExists(VersionInfoFile) then
-  begin
-    SaveStringToFile(VersionInfoFile, VersionInfo, False);
-  end;
-end;
-
 { Signing is configured through the [Setup] SignTool directive; see the
   commented example there. There is deliberately no PrepareToInstall hook:
   WriteVersionInfoFile is called from CurStepChanged(ssPostInstall), after
-  file extraction, so {app} is guaranteed to exist. }
+  file extraction, so the app directory is guaranteed to exist. }
