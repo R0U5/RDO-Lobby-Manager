@@ -27,6 +27,7 @@
 #define MyAppExeName "RdoLobbyManager.exe"
 #define MyAppPublisher "R0U5"
 #define MyAppURL "https://github.com/R0U5/rdo-lobby-manager"
+#define MyAppId "7D9C5A2B-1F3E-4A8C-B6D2-9E5F8A7B3C4D"
 
 [Setup]
 AppId={{7D9C5A2B-1F3E-4A8C-B6D2-9E5F8A7B3C4D}
@@ -60,11 +61,15 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 SetupLogging=yes
 
-; License page
-LicenseFile={#MyAppName}.license.txt
-LicenseTextFile={#MyAppName}.license.txt
-LicenseSilent=yes
-LicenseWarning=no
+; License page. The file lives at the repo root; this script lives in
+; packaging\, so the path is relative to the script.
+LicenseFile=..\LICENSE
+
+; Signing-ready. Configure a real certificate at build time and never commit
+; one. With a certificate in the Windows certificate store:
+;   SignTool=signtool sign /fd sha256 /tr https://timestamp.digicert.com /td sha256 /sha1 <thumbprint> $f
+;   SignedUninstaller=yes
+; The uninstaller is signed with the same SignTool when SignedUninstaller=yes.
 
 ; Branded visuals
 WizardImageFile=assets\wizard.bmp
@@ -104,16 +109,17 @@ Type: filesandordirs; Name: "{app}\_internal"
 Type: dirifempty; Name: "{app}"
 
 [Code]
-{ ── A page for the RDR2 install ──────────────────────────────────────────
+{ -- A page for the RDR2 install ------------------------------------------
 
   The Python module src/rdo_lobby_manager/domain/install_detect.py
   already walks Steam libraryfolders.vdf, the Rockstar launcher, and Epic
   manifests to find the install. The wizard calls the frozen exe with
-  --detect-install and parses its stdout, so the Pascal side never has
-  to know about any of those locations. }
+  --detect-install --out <file> and reads that file, so the Pascal side
+  never has to know about any of those locations. }
 
 var
   GameDirPage: TInputDirWizardPage;
+  OutputProgressPage: TOutputProgressWizardPage;
   Rdo2Path: String;
 
 function GetBestGuess(Path: String): String;
@@ -155,53 +161,79 @@ begin
     'inside the app later.',
     False, '');
   GameDirPage.Add('RDR2 folder (the one containing RDR2.exe):');
-end;
 
-{ Staged progress page }
-var
-  OutputProgressPage: TOutputProgressWizardPage;
+  { Staged progress page. Created here and shown during ssInstall so the
+    user sees named stages instead of a frozen wizard. }
+  OutputProgressPage := CreateOutputProgressPage(
+    'Installing RDO Lobby Manager',
+    'Please wait while Setup installs the application.');
+end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Detected: String;
   OutFile: String;
   Lines: TArrayOfString;
   S: String;
   ResultCode: Integer;
 begin
-  if CurStep <> ssInstall then Exit;
-  if GameDirPage.Values[0] <> '' then Exit;
-
-  { Files have been copied by now. Run the detect-install probe. }
-  OutFile := ExpandConstant('{tmp}\detect-install.out');
-  if not Exec(ExpandConstant('{app}\{#MyAppExeName}'),
-              '--detect-install --out "' + OutFile + '"', '', SW_HIDE,
-              ewWaitUntilTerminated, ResultCode) then Exit;
-  if ResultCode <> 0 then Exit;
-  if LoadStringsFromFile(OutFile, Lines) then
+  if CurStep = ssInstall then
   begin
-    if GetArrayLength(Lines) > 0 then
+    OutputProgressPage.Show;
+    OutputProgressPage.SetText('Preparing...', 0, 100);
+
+    { Files have been copied by now. Run the detect-install probe unless
+      the user already typed a path. }
+    if GameDirPage.Values[0] = '' then
     begin
-      S := Trim(Lines[0]);
-      if S <> '' then GameDirPage.Values[0] := S;
+      OutFile := ExpandConstant('{tmp}\detect-install.out');
+      if Exec(ExpandConstant('{app}\{#MyAppExeName}'),
+              '--detect-install --out "' + OutFile + '"', '', SW_HIDE,
+              ewWaitUntilTerminated, ResultCode) then
+      begin
+        if (ResultCode = 0) and LoadStringsFromFile(OutFile, Lines) then
+        begin
+          if GetArrayLength(Lines) > 0 then
+          begin
+            S := Trim(Lines[0]);
+            if S <> '' then GameDirPage.Values[0] := S;
+          end;
+        end;
+      end;
     end;
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    OutputProgressPage.SetText('Finishing up...', 100, 100);
+  end
+  else if CurStep = ssDone then
+  begin
+    OutputProgressPage.Hide;
   end;
 end;
 
-
+procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
+var
+  Pct: Integer;
+begin
+  if OutputProgressPage = nil then Exit;
+  if MaxProgress <= 0 then Exit;
+  Pct := (CurProgress * 100) div MaxProgress;
+  if Pct < 10 then
+    OutputProgressPage.SetText('Preparing...', Pct, 100)
+  else if Pct < 70 then
+    OutputProgressPage.SetText('Installing application files...', Pct, 100)
+  else if Pct < 85 then
+    OutputProgressPage.SetText('Creating shortcuts...', Pct, 100)
+  else if Pct < 95 then
+    OutputProgressPage.SetText('Registering uninstaller...', Pct, 100)
+  else
+    OutputProgressPage.SetText('Finishing up...', Pct, 100);
+end;
 
 procedure CurPageChanged(CurPageID: Integer);
-var
-  Detected: String;
 begin
-  if CurPageID <> GameDirPage.ID then Exit;
-  if GameDirPage.Values[0] <> '' then Exit;
-
-  { Only call out to the exe if it is already on disk -- this fires
-    before the install step, where the exe is in {app} but only after
-    Files have been copied. On a clean install the file is present
-    because Files runs in ssInstall step but the page shows earlier;
-    so the real hook for filling the guess is CurStepChanged. }
+  { The RDR2 guess is filled in CurStepChanged, after Files have been
+    copied and the frozen exe exists on disk. Nothing to do here. }
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -230,29 +262,26 @@ procedure WriteVersionInfoFile;
 var
   VersionInfo: String;
   VersionInfoFile: String;
+  Timestamp: String;
 begin
-  VersionInfo := '{' + #13 +
-                 '  "app": "rdo-lobby-manager",' + #13 +
-                 '  "version": "' + {#MyAppVersion} + '",' + #13 +
-                 '  "installed": "' + FormatDateTime('yyyy-MM-ddTHH:mm:ssZ', dtLocal) + '",' + #13 +
-                 '  "appid": "' + {#AppId} + '"' + #13 +
+  Timestamp := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':');
+  VersionInfo := '{' + #13#10 +
+                 '  "app": "rdo-lobby-manager",' + #13#10 +
+                 '  "version": "' + '{#MyAppVersion}' + '",' + #13#10 +
+                 '  "installed": "' + Timestamp + '",' + #13#10 +
+                 '  "appid": "' + '{#MyAppId}' + '"' + #13#10 +
                  '}';
   VersionInfoFile := ExpandConstant('{app}\version.json');
   if not FileExists(VersionInfoFile) then
   begin
-    with TFileStream.Create(VersionInfoFile, fmCreate or fmOpenWrite) do
-    try
-      Write(VersionInfo);
-    finally
-      Free;
-    end;
+    SaveStringToFile(VersionInfoFile, VersionInfo, False);
   end;
 end;
 
 { Signing-ready hooks }
 procedure PrepareToInstall(var NeedsRestart: Boolean);
 begin
-  // Add your signing logic here if needed
-  // Example: SignTool=...
+  { Signing is configured through the [Setup] SignTool directive; see the
+    commented example there. This hook only writes the version metadata. }
   WriteVersionInfoFile;
 end;
