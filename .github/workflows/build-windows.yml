@@ -33,29 +33,73 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[build]"
 
+      - name: Install dev dependencies for tests
+        shell: pwsh
+        run: |
+          python -m pip install -e ".[dev]"
+
+      - name: Run installer guard tests
+        shell: pwsh
+        run: |
+          python -m pytest tests/test_installer.py -q
+        # These tests verify the installer contract (static checks, no downloads, etc.)
+
       - name: Build single-file exe with PyInstaller
         shell: pwsh
         run: |
           pyinstaller packaging/rdo-lobby-manager.spec --noconfirm --clean
 
-      - name: Smoke-test the frozen exe
+      - name: Smoke-test the frozen exe with --out contract
         shell: pwsh
         run: |
-          .\dist\RdoLobbyManager.exe --selftest
+          $tempOut = Join-Path $env:TEMP 'rdo-lobby-manager-smoke-test.txt'
+          $result = & .\dist\RdoLobbyManager.exe --selftest --out $tempOut
+          $exitCode = $LASTEXITCODE
+          
+          if ($exitCode -ne 0) {
+            throw "Smoke-test failed with exit code $exitCode"
+          }
+          
+          if (Test-Path $tempOut) {
+            $output = Get-Content $tempOut -Raw
+            Write-Host "Smoke-test output: $output"
+            Remove-Item $tempOut -Force
+          } else {
+            Write-Host "Warning: Smoke-test did not create output file"
+          }
         # --selftest must exit 0 with all imports resolved. If it exits
         # non-zero, fail the build -- the user would get a confusing
         # import error on first launch.
+
+      - name: Compute version from tag
+        id: version
+        shell: pwsh
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+          else
+            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
+          fi
 
       - name: Build Inno Setup installer
         uses: Minionguyjpro/Inno-Setup-Action@1.2.2
         with:
           path: packaging/rdo-lobby-manager.iss
-          arguments: /DMyAppVersion=${{ github.ref_name == 'refs/tags/v*' && replace(github.ref_name, 'refs/tags/v', '') || inputs.version }}
+          arguments: /DMyAppVersion=${{ steps.version.outputs.version }}
 
       - name: List build artefacts
         shell: pwsh
         run: |
           Get-ChildItem -Path dist -Recurse | Select-Object FullName, Length
+
+      - name: Verify installer was built
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -Path dist -Filter "RDO-Lobby-Manager-Setup-*.exe" -File
+          if (-not $installer) {
+            throw "No installer found in dist/"
+          }
+          Write-Host "Found installer: $($installer.Name)"
 
       - name: Upload artefact
         uses: actions/upload-artifact@v4

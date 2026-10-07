@@ -27,33 +27,79 @@ def _bundle_dir() -> Path | None:
     return Path(getattr(sys, "_MEIPASS")) if hasattr(sys, "_MEIPASS") else None
 
 
-def _selftest(bundle: Path | None) -> int:
+def _selftest(bundle: Path | None, out_path: Path | None = None) -> int:
     """Report what actually made it into the bundle.
 
     A packaged build that cannot find its required modules still starts and
     shows a confusing import error. This prints the evidence up front so the
     failure is intelligible. Used by the installer's smoke-test path.
+    
+    If out_path is provided, writes the report to that file instead of stdout.
+    If out_path is None, writes to a temporary file and returns the path.
     """
-    print(f"frozen: {bundle is not None}")
-    print(f"_MEIPASS: {bundle}")
-    if bundle is not None:
-        # CustomTkinter ships themes + fonts as data files; if they did not
-        # make it into the bundle the GUI renders as broken Tk.
-        ctk_assets = bundle / "customtkinter" / "assets"
-        print(f"  customtkinter/assets: {'present' if ctk_assets.is_dir() else 'MISSING'}")
-
-    # Try the import the way the real GUI does it.
+    import tempfile
+    import os
+    
+    # Determine output destination
+    if out_path is not None:
+        output_file = out_path
+        should_close = False
+    else:
+        # Create a temporary file
+        temp_fd, temp_path = tempfile.mkstemp(prefix="rdo-lobby-manager-selftest-", suffix=".txt")
+        os.close(temp_fd)
+        output_file = Path(temp_path)
+        should_close = True
+    
     try:
-        from rdo_lobby_manager.app import AppController  # noqa: F401
-        from rdo_lobby_manager.ui.main_window import MainWindow  # noqa: F401
-        print("rdo_lobby_manager imports: ok")
-        return 0
-    except Exception as exc:  # noqa: BLE001 — selftest must report everything
-        print(f"rdo_lobby_manager imports: FAILED ({type(exc).__name__}: {exc})")
+        # Build the report content
+        lines = []
+        lines.append(f"frozen: {bundle is not None}")
+        lines.append(f"_MEIPASS: {bundle}")
+        if bundle is not None:
+            # CustomTkinter ships themes + fonts as data files; if they did not
+            # make it into the bundle the GUI renders as broken Tk.
+            ctk_assets = bundle / "customtkinter" / "assets"
+            lines.append(f"  customtkinter/assets: {'present' if ctk_assets.is_dir() else 'MISSING'}")
+
+        # Try the import the way the real GUI does it.
+        try:
+            from rdo_lobby_manager.app import AppController  # noqa: F401
+            from rdo_lobby_manager.ui.main_window import MainWindow  # noqa: F401
+            lines.append("rdo_lobby_manager imports: ok")
+            result = 0
+        except Exception as exc:  # noqa: BLE001 — selftest must report everything
+            lines.append(f"rdo_lobby_manager imports: FAILED ({type(exc).__name__}: {exc})")
+            result = 1
+        
+        # Write to file
+        with open(output_file, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines))
+        
+        # If we created a temp file, return the path for the caller to clean up
+        if should_close:
+            return result, str(output_file)
+        else:
+            return result
+    except Exception as exc:
+        # If we can't write to the output file, fall back to stdout
+        if should_close and output_file.exists():
+            try:
+                output_file.unlink()
+            except:
+                pass
+        # Try to write to stdout as last resort
+        try:
+            import sys
+            if sys.stdout is not None:
+                sys.stdout.write(f"ERROR writing to output file: {exc}\n")
+                sys.stdout.flush()
+        except:
+            pass
         return 1
 
 
-def _detect_install() -> int:
+def _detect_install(out_path: Path | None = None) -> int | tuple[int, str]:
     """Print the best RDR2 install guess and exit.
 
     Called by the Inno Setup wizard so the existing Python module does the
@@ -64,18 +110,61 @@ def _detect_install() -> int:
 
         line 1  : best-guess install path, or empty string if none
         line 2+ : all candidates, one per line, as ``path\\tsource``
+    
+    If out_path is provided, writes the report to that file instead of stdout.
+    If out_path is None, writes to a temporary file and returns the path.
     """
-    from rdo_lobby_manager.domain.install_detect import (
-        best_guess_install,
-        find_all_candidates,
-    )
-    best = best_guess_install()
-    print(str(best) if best is not None else "")
-    for c in find_all_candidates():
-        # Tab-separated so the Inno Setup side can split on it without
-        # needing to re-parse the human-readable marker.
-        print(f"{c.path}\t{c.source}")
-    return 0
+    import tempfile
+    import os
+    
+    # Determine output destination
+    if out_path is not None:
+        output_file = out_path
+        should_close = False
+    else:
+        # Create a temporary file
+        temp_fd, temp_path = tempfile.mkstemp(prefix="rdo-lobby-manager-detect-install-", suffix=".txt")
+        os.close(temp_fd)
+        output_file = Path(temp_path)
+        should_close = True
+    
+    try:
+        from rdo_lobby_manager.domain.install_detect import (
+            best_guess_install,
+            find_all_candidates,
+        )
+        best = best_guess_install()
+        lines = [str(best) if best is not None else ""]
+        for c in find_all_candidates():
+            # Tab-separated so the Inno Setup side can split on it without
+            # needing to re-parse the human-readable marker.
+            lines.append(f"{c.path}\t{c.source}")
+        
+        # Write to file
+        with open(output_file, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines))
+        
+        # If we created a temp file, return the path for the caller to clean up
+        if should_close:
+            return 0, str(output_file)
+        else:
+            return 0
+    except Exception as exc:
+        # If we can't write to the output file, fall back to stdout
+        if should_close and output_file.exists():
+            try:
+                output_file.unlink()
+            except:
+                pass
+        # Try to write to stdout as last resort
+        try:
+            import sys
+            if sys.stdout is not None:
+                sys.stdout.write(f"ERROR writing to output file: {exc}\n")
+                sys.stdout.flush()
+        except:
+            pass
+        return 1
 
 
 def main() -> int:
@@ -89,10 +178,44 @@ def main() -> int:
         # only needs to be on sys.path, which PyInstaller handles.
         pass
 
+    # Parse --out parameter
+    out_path = None
+    if "--out" in sys.argv:
+        try:
+            idx = sys.argv.index("--out")
+            if idx + 1 < len(sys.argv):
+                out_path = Path(sys.argv[idx + 1])
+        except (ValueError, IndexError):
+            pass
+
     if "--selftest" in sys.argv:
-        raise SystemExit(_selftest(bundle))
+        result = _selftest(bundle, out_path)
+        if isinstance(result, tuple):
+            # _selftest returned (exit_code, temp_file_path)
+            exit_code, temp_file = result
+            # Clean up temp file if we created one
+            if temp_file and Path(temp_file).exists():
+                try:
+                    Path(temp_file).unlink()
+                except:
+                    pass
+            raise SystemExit(exit_code)
+        else:
+            raise SystemExit(result)
     if "--detect-install" in sys.argv:
-        raise SystemExit(_detect_install())
+        result = _detect_install(out_path)
+        if isinstance(result, tuple):
+            # _detect_install returned (exit_code, temp_file_path)
+            exit_code, temp_file = result
+            # Clean up temp file if we created one
+            if temp_file and Path(temp_file).exists():
+                try:
+                    Path(temp_file).unlink()
+                except:
+                    pass
+            raise SystemExit(exit_code)
+        else:
+            raise SystemExit(result)
 
     # Bare run, or unknown args → start the GUI.
     from rdo_lobby_manager.__main__ import main as package_main
