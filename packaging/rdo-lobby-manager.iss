@@ -181,7 +181,8 @@ begin
   if CurStep = ssInstall then
   begin
     OutputProgressPage.Show;
-    OutputProgressPage.SetText('Preparing...', 0, 100);
+    OutputProgressPage.SetText('Preparing...', '');
+    OutputProgressPage.SetProgress(0, 100);
 
     { Files have been copied by now. Run the detect-install probe unless
       the user already typed a path. }
@@ -205,7 +206,8 @@ begin
   end
   else if CurStep = ssPostInstall then
   begin
-    OutputProgressPage.SetText('Finishing up...', 100, 100);
+    OutputProgressPage.SetText('Finishing up...', '');
+    OutputProgressPage.SetProgress(100, 100);
     { Files are extracted by now, so {app} exists. Write the auto-update
       metadata here -- PrepareToInstall runs before extraction and the
       write would silently fail there. }
@@ -220,20 +222,23 @@ end;
 procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
 var
   Pct: Integer;
+  Stage: String;
 begin
   if OutputProgressPage = nil then Exit;
   if MaxProgress <= 0 then Exit;
   Pct := (CurProgress * 100) div MaxProgress;
   if Pct < 10 then
-    OutputProgressPage.SetText('Preparing...', Pct, 100)
+    Stage := 'Preparing...'
   else if Pct < 70 then
-    OutputProgressPage.SetText('Installing application files...', Pct, 100)
+    Stage := 'Installing application files...'
   else if Pct < 85 then
-    OutputProgressPage.SetText('Creating shortcuts...', Pct, 100)
+    Stage := 'Creating shortcuts...'
   else if Pct < 95 then
-    OutputProgressPage.SetText('Registering uninstaller...', Pct, 100)
+    Stage := 'Registering uninstaller...'
   else
-    OutputProgressPage.SetText('Finishing up...', Pct, 100);
+    Stage := 'Finishing up...';
+  OutputProgressPage.SetText(Stage, '');
+  OutputProgressPage.SetProgress(Pct, 100);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
