@@ -204,9 +204,17 @@ var
 begin
   if CurStep = ssInstall then
   begin
-    OutputProgressPage.Show;
-    OutputProgressPage.SetText('Preparing...', '');
-    OutputProgressPage.SetProgress(0, 100);
+    { The only legal place to drive the custom progress page: show it once,
+      set the initial stage, and set the starting progress. SetText rebuilds
+      the page's internal TList, so it must never be called from the
+      per-tick CurInstallProgressChanged hook or after the install list is
+      finalized. }
+    if OutputProgressPage <> nil then
+    begin
+      OutputProgressPage.Show;
+      OutputProgressPage.SetText('Preparing...', '');
+      OutputProgressPage.SetProgress(0, 100);
+    end;
 
     { Files have been copied by now. Run the detect-install probe unless
       the user already typed a path. }
@@ -230,8 +238,8 @@ begin
   end
   else if CurStep = ssPostInstall then
   begin
-    OutputProgressPage.SetText('Finishing up...', '');
-    OutputProgressPage.SetProgress(100, 100);
+    { Do not touch the progress page here: the install list has been
+      finalized and SetText/SetProgress would index past its range. }
     { Files are extracted by now, so the app directory exists. Write the auto-update
       metadata here -- PrepareToInstall runs before extraction and the
       write would silently fail there. }
@@ -239,30 +247,9 @@ begin
   end
   else if CurStep = ssDone then
   begin
-    OutputProgressPage.Hide;
+    if OutputProgressPage <> nil then
+      OutputProgressPage.Hide;
   end;
-end;
-
-procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
-var
-  Pct: Integer;
-  Stage: String;
-begin
-  if OutputProgressPage = nil then Exit;
-  if MaxProgress <= 0 then Exit;
-  Pct := (CurProgress * 100) div MaxProgress;
-  if Pct < 10 then
-    Stage := 'Preparing...'
-  else if Pct < 70 then
-    Stage := 'Installing application files...'
-  else if Pct < 85 then
-    Stage := 'Creating shortcuts...'
-  else if Pct < 95 then
-    Stage := 'Registering uninstaller...'
-  else
-    Stage := 'Finishing up...';
-  OutputProgressPage.SetText(Stage, '');
-  OutputProgressPage.SetProgress(Pct, 100);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);

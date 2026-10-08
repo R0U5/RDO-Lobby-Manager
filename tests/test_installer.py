@@ -81,19 +81,54 @@ def test_iss_license_and_progress():
 
     assert "LicenseFile=..\\LICENSE" in content, "LicenseFile must point at the repo LICENSE"
 
-    # Staged progress page is created and used.
+    # Staged progress page is created and used. The per-tick stage text was
+    # removed with the lifecycle fix (see test_iss_progress_page_lifecycle_is_legal);
+    # the page is now driven once from CurStepChanged(ssInstall).
     assert "CreateOutputProgressPage" in content, "Progress page is never created"
     assert "OutputProgressPage.SetText" in content, "Progress page text is never set"
     assert "OutputProgressPage.Show" in content, "Progress page is never shown"
     assert "OutputProgressPage.Hide" in content, "Progress page is never hidden"
-    for stage in (
-        "Preparing",
-        "Installing application files",
-        "Creating shortcuts",
-        "Registering uninstaller",
-        "Finishing up",
-    ):
-        assert stage in content, f"Missing progress stage: {stage}"
+    assert "Preparing" in content, "Missing progress stage: Preparing"
+
+
+def test_iss_progress_page_lifecycle_is_legal():
+    """The progress page must not be written to after the install list finalizes.
+
+    Regression guard for the Inno Setup "List index out of bounds (16)" crash:
+    TOutputProgressWizardPage.SetText rebuilds the page's internal TList, so it
+    must not be called from the per-tick CurInstallProgressChanged hook, and the
+    ssPostInstall branch must not touch the page at all.
+    """
+    content = _read(PACKAGING_DIR / "rdo-lobby-manager.iss")
+
+    # Strip Pascal brace comments so prose mentioning the method names does not
+    # trip the guard; only real code should be inspected.
+    code = re.sub(r"\{[^}]*\}", "", content)
+
+    # CurInstallProgressChanged must not call SetText (or be absent entirely).
+    handler = re.search(
+        r"procedure\s+CurInstallProgressChanged\b.*?\nend;",
+        code,
+        re.DOTALL,
+    )
+    if handler is not None:
+        assert "SetText" not in handler.group(0), (
+            "CurInstallProgressChanged must not call SetText (TList range crash)"
+        )
+
+    # The ssPostInstall branch must not touch the progress page.
+    post = re.search(
+        r"CurStep\s*=\s*ssPostInstall\b.*?(?=else\s+if\s+CurStep|end;)",
+        code,
+        re.DOTALL,
+    )
+    assert post is not None, "Missing ssPostInstall branch"
+    assert "SetText" not in post.group(0), "ssPostInstall must not call SetText"
+    assert "SetProgress" not in post.group(0), "ssPostInstall must not call SetProgress"
+
+    # A legal Show + at least one SetProgress must remain.
+    assert "OutputProgressPage.Show" in code, "Progress page is never shown"
+    assert "OutputProgressPage.SetProgress" in code, "Progress page never advances"
 
 
 def test_iss_dist_paths_resolve_from_script_dir():
