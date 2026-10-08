@@ -291,6 +291,34 @@ function Run-SelfTest {
     Write-Log "Self-test passed"
 }
 
+function Get-IsccSearchPaths {
+    # The places Inno Setup 6 installs ISCC.exe on a normal Windows box.
+    # Returned so both the lookup and the "not found" message agree.
+    $paths = @()
+    if (${env:ProgramFiles(x86)}) {
+        $paths += (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+    }
+    if ($env:ProgramFiles) {
+        $paths += (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+    }
+    if ($env:LOCALAPPDATA) {
+        $paths += (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+    }
+    return $paths
+}
+
+function Get-IsccPath {
+    # Locate the Inno Setup command-line compiler. We never download or run
+    # an installer for it (no-download-primitive rule); if it is missing the
+    # caller prints exactly what to install and where to get it.
+    foreach ($candidate in (Get-IsccSearchPaths)) {
+        if (Test-Path $candidate) { return $candidate }
+    }
+    $onPath = Get-Command iscc -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    return $null
+}
+
 function Build-InnoSetup {
     param([string]$Version)
     
@@ -299,13 +327,24 @@ function Build-InnoSetup {
     
     Write-Log "Building Inno Setup installer..."
     
+    # One-command build: find ISCC, or tell the user exactly what to install.
+    # We deliberately do not auto-download or run an installer for it.
+    $iscc = Get-IsccPath
+    if (-not $iscc) {
+        $searched = (Get-IsccSearchPaths) -join '; '
+        throw ("Inno Setup 6 (ISCC.exe) was not found. Install it from " +
+               "https://jrsoftware.org/isdl.php and re-run this script. " +
+               "Searched: $searched; and PATH.")
+    }
+    Write-Log "Using Inno Setup compiler: $iscc"
+    
     # Run Inno Setup
     $isccArgs = @(
         '/DMyAppVersion=' + $Version,
         $issPath
     )
     
-    & iscc $isccArgs
+    & $iscc $isccArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup build failed with exit code $LASTEXITCODE"
     }
