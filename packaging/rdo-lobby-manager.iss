@@ -19,7 +19,7 @@
 ; everyone else.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0a0"
+  #define MyAppVersion "2.0.0b0"
 #endif
 
 #define MyAppName "RDO Lobby Manager"
@@ -243,27 +243,11 @@ begin
   end;
 end;
 
-procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
-var
-  Pct: Integer;
-  Stage: String;
-begin
-  if OutputProgressPage = nil then Exit;
-  if MaxProgress <= 0 then Exit;
-  Pct := (CurProgress * 100) div MaxProgress;
-  if Pct < 10 then
-    Stage := 'Preparing...'
-  else if Pct < 70 then
-    Stage := 'Installing application files...'
-  else if Pct < 85 then
-    Stage := 'Creating shortcuts...'
-  else if Pct < 95 then
-    Stage := 'Registering uninstaller...'
-  else
-    Stage := 'Finishing up...';
-  OutputProgressPage.SetText(Stage, '');
-  OutputProgressPage.SetProgress(Pct, 100);
-end;
+{ REMOVED: CurInstallProgressChanged - it drove SetText/SetProgress on every
+  tick and again in ssPostInstall after the page's internal TList finalized,
+  causing "List index out of bounds (16) / TList range is 0..15". The staged
+  CurStepChanged approach above is the only legal lifecycle for
+  TOutputProgressWizardPage. }
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
