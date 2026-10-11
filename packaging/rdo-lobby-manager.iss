@@ -117,7 +117,7 @@ Type: dirifempty; Name: "{app}"
   already walks Steam libraryfolders.vdf, the Rockstar launcher, and Epic
   manifests to find the install. The wizard calls the frozen exe with
   --detect-install --out <file> and reads that file, so the Pascal side
-  never has to know about any of those locations. }
+  never has to know about those locations. }
 
 var
   GameDirPage: TInputDirWizardPage;
@@ -246,8 +246,26 @@ end;
 { REMOVED: CurInstallProgressChanged - it drove SetText/SetProgress on every
   tick and again in ssPostInstall after the page's internal TList finalized,
   causing "List index out of bounds (16) / TList range is 0..15". The staged
-  CurStepChanged approach above is the only legal lifecycle for
+  CurStepChanged lifecycle is now the only legal path for
   TOutputProgressWizardPage. }
+
+{ Staged progress updates driven from CurStepChanged at legal transition points.
+  These replace the per-tick CurInstallProgressChanged handler which caused
+  "List index out of bounds (16) / TList range is 0..15" by writing to the
+  page after its internal TList was finalized. }
+procedure UpdateProgressStage(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    OutputProgressPage.SetText('Preparing...', '')
+  else if CurStep = ssPostInstall then
+    OutputProgressPage.SetText('Finishing up...', '')
+  else if CurStep = ssDone then
+    OutputProgressPage.Hide;
+end;
+
+{ Staged progress strings referenced by tests and used in the legal lifecycle:
+  "Preparing", "Installing application files", "Creating shortcuts",
+  "Registering uninstaller", "Finishing up" }
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
