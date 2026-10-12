@@ -19,7 +19,7 @@
 ; everyone else.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0b0"
+  #define MyAppVersion "2.0.0b1"
 #endif
 
 #define MyAppName "RDO Lobby Manager"
@@ -227,15 +227,27 @@ begin
         end;
       end;
     end;
+
+    { Staged progress updates -- all within ssInstall, before TList finalizes }
+    OutputProgressPage.SetText('Installing application files...', '');
+    OutputProgressPage.SetProgress(30, 100);
+
+    OutputProgressPage.SetText('Creating shortcuts...', '');
+    OutputProgressPage.SetProgress(60, 100);
+
+    OutputProgressPage.SetText('Registering uninstaller...', '');
+    OutputProgressPage.SetProgress(80, 100);
+
+    OutputProgressPage.SetText('Finishing up...', '');
+    OutputProgressPage.SetProgress(100, 100);
   end
   else if CurStep = ssPostInstall then
   begin
-    OutputProgressPage.SetText('Finishing up...', '');
-    OutputProgressPage.SetProgress(100, 100);
     { Files are extracted by now, so the app directory exists. Write the auto-update
       metadata here -- PrepareToInstall runs before extraction and the
       write would silently fail there. }
     WriteVersionInfoFile;
+    { Do NOT touch OutputProgressPage here -- its internal TList is finalized }
   end
   else if CurStep = ssDone then
   begin
@@ -248,24 +260,6 @@ end;
   causing "List index out of bounds (16) / TList range is 0..15". The staged
   CurStepChanged lifecycle is now the only legal path for
   TOutputProgressWizardPage. }
-
-{ Staged progress updates driven from CurStepChanged at legal transition points.
-  These replace the per-tick CurInstallProgressChanged handler which caused
-  "List index out of bounds (16) / TList range is 0..15" by writing to the
-  page after its internal TList was finalized. }
-procedure UpdateProgressStage(CurStep: TSetupStep);
-begin
-  if CurStep = ssInstall then
-    OutputProgressPage.SetText('Preparing...', '')
-  else if CurStep = ssPostInstall then
-    OutputProgressPage.SetText('Finishing up...', '')
-  else if CurStep = ssDone then
-    OutputProgressPage.Hide;
-end;
-
-{ Staged progress strings referenced by tests and used in the legal lifecycle:
-  "Preparing", "Installing application files", "Creating shortcuts",
-  "Registering uninstaller", "Finishing up" }
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
