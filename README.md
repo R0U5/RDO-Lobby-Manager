@@ -144,8 +144,10 @@ passphrases or edit game files directly), the app adds these safeguards:
 - Not a multiplayer mod. It edits files the *existing* RDO matchmaking reads at
   launch. RDO itself is the network — this tool just points your game at the
   lobby you want.
-- Not a way to bypass the game's boot flow for anything other than private
-  lobbies. Both modified files must be in place when RDR2 starts.
+- Not a general-purpose boot-flow editor. The boot files it writes are a
+  fixed template that bypasses the normal RDR2 lobby browser and sends the
+  game directly to the account picker (required for private-lobby play).
+- Not affiliated with Rockstar Games. This is an independent, fan-made tool.
 
 ## Requirements
 
@@ -214,8 +216,9 @@ On first launch the app tries to find RDR2 automatically. Then:
 2. Click **+ New Lobby**, enter a name, the shared passphrase, and the lobby
    number (leave it at `1` unless you need a second simultaneous lobby for
    the same passphrase).
-3. Select the lobby and click **Apply to RDR2** (or double-click it in the
-   sidebar). The current-session card switches to *Private lobby*.
+3. Select the lobby and click **Apply to RDR2** (or double-click the sidebar
+   card). The current-session card switches to *Private lobby*. The sidebar
+   also has **Edit**, **Delete**, and **Trash** buttons for managing saved lobbies.
 4. Start RDR2 — it launches into the private lobby. Friends use the same
    passphrase and lobby number in their own copy of the app.
 5. To return to normal matchmaking, close RDR2 and click **Go Public**, then
@@ -223,7 +226,7 @@ On first launch the app tries to find RDR2 automatically. Then:
 
 Keyboard shortcuts: `Ctrl+N` new lobby, `Ctrl+Enter` apply selected lobby,
 `Ctrl+S` save changes, `Ctrl+O` change folder, `Ctrl+D` auto-detect,
-`Ctrl+T` trash, `F5` refresh.
+`Ctrl+T` trash, `Ctrl+F5` go public, `F5` refresh.
 
 If extra uniqueness is enabled, it is written on the next apply and shown on
 the session card; everyone in the group must use the same value.
