@@ -12,8 +12,22 @@ import os
 import sys
 from pathlib import Path
 
+from rdo_lobby_manager.util.fs_security import restrict_to_owner
+
 APP_NAME = "RDOLobbyManager"
 APP_AUTHOR = "R0U5"
+
+# Directories whose ACL/mode we already hardened this process.
+_HARDENED_DIRS: set[str] = set()
+
+
+def _ensure_private_dir(path: Path) -> Path:
+    """Create ``path`` (and parents) and restrict it to the current user."""
+    path.mkdir(parents=True, exist_ok=True)
+    key = str(path)
+    if key not in _HARDENED_DIRS and restrict_to_owner(path, is_dir=True):
+        _HARDENED_DIRS.add(key)
+    return path
 
 
 def _xdg(env_var: str, fallback: Path) -> Path:
@@ -36,9 +50,7 @@ def user_data_dir() -> Path:
     else:
         base = _xdg("XDG_DATA_HOME", Path.home() / ".local" / "share")
 
-    path = base / APP_NAME
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return _ensure_private_dir(base / APP_NAME)
 
 
 def user_config_dir() -> Path:
@@ -51,9 +63,7 @@ def user_config_dir() -> Path:
         return user_data_dir()
 
     base = _xdg("XDG_CONFIG_HOME", Path.home() / ".config")
-    path = base / APP_NAME
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return _ensure_private_dir(base / APP_NAME)
 
 
 def user_cache_dir() -> Path:
@@ -68,9 +78,7 @@ def user_cache_dir() -> Path:
     else:
         base = _xdg("XDG_CACHE_HOME", Path.home() / ".cache")
 
-    path = base / APP_NAME
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return _ensure_private_dir(base / APP_NAME)
 
 
 def user_log_dir() -> Path:
@@ -89,9 +97,7 @@ def user_log_dir() -> Path:
 
 def lobby_store_dir() -> Path:
     """Directory holding .lobby files (one per saved configuration)."""
-    path = user_data_dir() / "lobbies"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return _ensure_private_dir(user_data_dir() / "lobbies")
 
 
 def config_file() -> Path:
@@ -110,6 +116,4 @@ def crypto_key_file() -> Path:
 
 def log_file() -> Path:
     """Path to the rolling log file."""
-    path = user_log_dir()
-    path.mkdir(parents=True, exist_ok=True)
-    return path / "rdo_lobby_manager.log"
+    return _ensure_private_dir(user_log_dir()) / "rdo_lobby_manager.log"

@@ -6,7 +6,7 @@ import logging
 import sys
 from pathlib import Path
 
-from rdo_lobby_manager.config.paths import log_file
+from rdo_lobby_manager.config import paths as app_paths
 
 _LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 _DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -20,7 +20,7 @@ def setup_logging(level: int = logging.INFO) -> None:
     if _configured:
         return
 
-    log_path: Path = log_file()
+    log_path: Path = app_paths.log_file()
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
     # File handler: everything at INFO+, keeps history

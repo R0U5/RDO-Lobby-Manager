@@ -426,6 +426,31 @@ def test_third_party_actions_pinned_to_sha():
     assert "v1.2.2" in content, "Keep a comment naming the pinned version"
 
 
+def test_workflow_least_privilege_and_all_actions_pinned():
+    """Every action is SHA-pinned and only the release job can write."""
+    workflow = yaml.safe_load(_read(WORKFLOW_PATH))
+
+    assert workflow.get("permissions") == {"contents": "read"}, (
+        "Workflow-level permissions must be read-only"
+    )
+    assert workflow["jobs"]["build"].get("permissions") in (None, {"contents": "read"}), (
+        "Build job must not have write permissions"
+    )
+    assert workflow["jobs"]["release"]["permissions"] == {"contents": "write"}, (
+        "Release job needs contents: write to attach the installer"
+    )
+    assert workflow["jobs"]["release"]["needs"] == "build"
+
+    for job_name, job in workflow["jobs"].items():
+        for step in job["steps"]:
+            uses = step.get("uses")
+            if not uses:
+                continue
+            assert re.search(r"@[0-9a-f]{40}$", uses), (
+                f"{job_name} step {step.get('name')!r} uses movable ref {uses!r}"
+            )
+
+
 def test_iss_version_json_written_post_install():
     """version.json is written after file extraction, not in PrepareToInstall (F2)."""
     content = _read(PACKAGING_DIR / "rdo-lobby-manager.iss")

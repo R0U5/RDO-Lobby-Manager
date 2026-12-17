@@ -12,7 +12,7 @@ on:
         default: '2.0.0a0'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -20,10 +20,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
@@ -171,15 +171,31 @@ jobs:
           Write-Host "Silent install smoke-test passed: $installedExe"
 
       - name: Upload artefact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: RDO-Lobby-Manager-Setup
           path: dist/RDO-Lobby-Manager-Setup-*.exe
           if-no-files-found: error
 
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    # Only the release job can write to the repository; the build job that
+    # runs dependency installs and tests stays read-only.
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download artefact
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: RDO-Lobby-Manager-Setup
+          path: dist
+
       - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/RDO-Lobby-Manager-Setup-*.exe
           fail_on_unmatched_files: true

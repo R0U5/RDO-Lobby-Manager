@@ -20,7 +20,7 @@
 ; everyone else.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0a0"
+  #define MyAppVersion "2.0.0b1"
 #endif
 
 #define MyAppName "RDO Lobby Manager"
@@ -202,6 +202,22 @@ begin
       Exec(ExpandConstant('{app}\{#MyAppExeName}'),
            '--detect-install --out "' + OutFile + '"', '', SW_HIDE,
            ewWaitUntilTerminated, ResultCode);
+    end;
+
+    { Staged progress updates -- all within ssInstall, before TList finalizes. }
+    if OutputProgressPage <> nil then
+    begin
+      OutputProgressPage.SetText('Installing application files...', '');
+      OutputProgressPage.SetProgress(30, 100);
+
+      OutputProgressPage.SetText('Creating shortcuts...', '');
+      OutputProgressPage.SetProgress(60, 100);
+
+      OutputProgressPage.SetText('Registering uninstaller...', '');
+      OutputProgressPage.SetProgress(80, 100);
+
+      OutputProgressPage.SetText('Finishing up...', '');
+      OutputProgressPage.SetProgress(100, 100);
     end;
   end
   else if CurStep = ssPostInstall then

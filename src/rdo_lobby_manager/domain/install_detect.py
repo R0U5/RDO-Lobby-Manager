@@ -1,24 +1,19 @@
 """Auto-detect RDR2 install locations across Steam, Epic, and Rockstar Launcher.
 
-The original Qt6 tool made the user pick a directory via file dialog every
-time. We can do better: RDR2 has a small set of well-known install
-locations per platform, and we can find them deterministically.
-
-This module returns *candidates* (paths that look like RDR2 installs), not
-just one answer. The UI shows a list and lets the user pick — which is
-strictly better than the original "type a path" UX.
-
-We only *detect* — we never *launch* Steam/Epic/Rockstar. We're not trying
-to integrate with their APIs; we're just reading their filesystem layouts
-where the games are commonly installed.
+Detection is best-effort and read-only: we inspect registry keys, launcher
+metadata files and common directories, then validate each candidate by
+checking for the game's executables and ``x64`` data folder.
 """
 
 from __future__ import annotations
 
+import ctypes
+import json
+import os
 import platform
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,25 +21,24 @@ from rdo_lobby_manager.util.log import get_logger
 
 _LOG = get_logger(__name__)
 
-
 # --- Constants ---
 
-# The single file that proves "this is the RDR2 install root": on every
-# platform, the game ships a `RDR2.exe` (Windows) or `RDR2` (Linux) in
-# its root. We use this to validate candidates we find.
 _RDR2_EXE_WINDOWS = "RDR2.exe"
 _RDR2_EXE_LINUX = "RDR2"
 
-# Steam's default library location on each platform. These are the
-# hard-coded fallbacks; users who moved their library have custom paths
-# in `config.vdf` which we also search.
-_STEAM_DEFAULT_PATHS = {
+# GetDriveTypeW return value for a mapped network drive.
+_DRIVE_REMOTE = 4
+
+# Steam's default library locations per platform (fallbacks when the registry
+# has nothing or on non-Windows platforms).
+_STEAM_DEFAULT_PATHS: dict[str, list[Path]] = {
     "win32": [
         Path("C:/Program Files (x86)/Steam"),
         Path("C:/Program Files/Steam"),
     ],
     "linux": [
         Path.home() / ".steam" / "steam",
+        Path.home() / ".steam" / "root",
         Path.home() / ".local" / "share" / "Steam",
     ],
     "darwin": [
@@ -53,42 +47,40 @@ _STEAM_DEFAULT_PATHS = {
 }
 
 # Subpath inside a Steam library where RDR2 installs.
-_STEAM_RDR2_SUBPATH_WIN = "steamapps/common/Red Dead Redemption 2"
-_STEAM_RDR2_SUBPATH_LINUX = "steamapps/common/Red Dead Redemption 2"
+_STEAM_RDR2_SUBPATH = "steamapps/common/Red Dead Redemption 2"
+_STEAM_RDR2_APPID = "1174180"
 
-# Epic Games Store: manifests live at .com/Epic/EpicGamesLauncher/Data/...
-_EPIC_DEFAULT_PATHS = {
+_EPIC_DEFAULT_PATHS: dict[str, list[Path]] = {
     "win32": [
+        Path("C:/ProgramData/Epic/EpicGamesLauncher/Data/Manifests"),
         Path("C:/Program Files/Epic Games"),
     ],
     "darwin": [
         Path.home() / "Library" / "Application Support" / "Epic",
     ],
-    # Epic on Linux is via Heroic/Lutris, not first-party — skip
 }
-_EPIC_MANIFEST_SUBDIR = "EpicGamesLauncher/Data/Manifests"
 _EPIC_RDR2_APP_NAME = "Red Dead Redemption 2"
+_EPIC_RDR2_APP_NAMES = (
+    "red dead redemption 2",
+    "reddeadredemption2",
+    "rdr2",
+)
 
-# Rockstar Launcher: installs to a fixed path on Windows, harder to find on
-# Linux. We check the most common locations.
-_ROCKSTAR_DEFAULT_PATHS = {
+_ROCKSTAR_DEFAULT_PATHS: dict[str, list[Path]] = {
     "win32": [
-        Path("C:/Program Files/Rockstar Games/Launcher"),
-        Path("C:/Program Files (x86)/Rockstar Games/Launcher"),
+        Path("C:/Program Files/Rockstar Games/Red Dead Redemption 2"),
+        Path("C:/Program Files (x86)/Rockstar Games/Red Dead Redemption 2"),
+        Path("C:/Program Files/Rockstar Games/Launcher/Red Dead Redemption 2"),
+        Path("C:/Program Files (x86)/Rockstar Games/Launcher/Red Dead Redemption 2"),
     ],
 }
-# RDR2 install inside Rockstar Launcher's library is at:
-#   <launcher_exe_dir>/../../Red Dead Redemption 2
-# or via the launcher's "Games" library folder. The exact location is
-# user-configurable; we check the most common default.
 
-# Paths we use to *validate* that a candidate really is RDR2. If any of
-# these exist in the directory, it's almost certainly RDR2.
+# Marker files/dirs that together prove "this is an RDR2 install root".
 _RDR2_MARKERS = (
-    "RDR2.exe",  # Windows game binary
-    "RDR2",  # Linux game binary (Proton)
-    "x64",  # 64-bit engine data — present in every install
-    "PlayRDR2.exe",  # Rockstar's launcher for the game
+    "RDR2.exe",
+    "RDR2",
+    "x64",
+    "PlayRDR2.exe",
 )
 
 
@@ -99,9 +91,8 @@ _RDR2_MARKERS = (
 class InstallCandidate:
     """A possible RDR2 install location.
 
-    `source` is a human-readable label of where we found this candidate
-    ("Steam default", "Epic manifest", "Rockstar default", etc.) so the
-    UI can show "where did this come from" without making the user guess.
+    ``source`` is a human-readable label of where we found this candidate
+    ("Steam library", "Epic Games Store manifest", "Rockstar Launcher", ...).
     """
 
     path: Path
@@ -117,29 +108,150 @@ class InstallCandidate:
 # --- Validation ---
 
 
-def is_valid_rdr2_install(path: Path) -> bool:
-    """Return True if `path` looks like an RDR2 install directory.
+def normalize_install_path(path: Path) -> Path:
+    """Accept a few common mistakes (selecting ``x64`` or ``x64/data``)."""
+    try:
+        resolved = path.expanduser()
+    except (OSError, RuntimeError):
+        resolved = path
+    if resolved.name.lower() == "data" and resolved.parent.name.lower() == "x64":
+        return resolved.parent.parent
+    if resolved.name.lower() == "x64" and (resolved / "data").is_dir():
+        return resolved.parent
+    return resolved
 
-    We require at least 2 of the marker files/dirs to be present, so a
-    random directory containing just an `x64` folder (some other games
-    have one too) doesn't false-positive.
+
+def is_network_path(path: Path) -> bool:
+    """Return True for UNC paths and, on Windows, mapped network drives.
+
+    Network installs are rejected so the app never reads or writes game files
+    (or backups) across SMB shares.
     """
+    text = str(path)
+    if text.startswith(("\\\\", "//")):
+        return True
+    if sys.platform == "win32":
+        drive = path.drive
+        if drive:
+            try:
+                root = drive + "\\"
+                drive_type = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))
+                if drive_type == _DRIVE_REMOTE:
+                    return True
+            except (AttributeError, OSError, ValueError):
+                pass
+    return False
+
+
+def is_valid_rdr2_install(path: Path) -> bool:
+    """Return True if ``path`` looks like an RDR2 install directory.
+
+    Requires the ``x64`` folder plus either the game executable or Rockstar's
+    pre-launcher, so random folders named "Red Dead Redemption 2" or partial
+    Steam library leftovers are rejected. Network paths are rejected.
+    """
+    path = normalize_install_path(path)
+    if is_network_path(path):
+        return False
     if not path.is_dir():
         return False
     hits = sum(1 for marker in _RDR2_MARKERS if (path / marker).exists())
-    return hits >= 2
+    has_x64 = (path / "x64").is_dir()
+    has_exe = (path / _RDR2_EXE_WINDOWS).is_file() or (path / _RDR2_EXE_LINUX).is_file()
+    has_prelauncher = (path / "PlayRDR2.exe").is_file()
+    if has_x64 and (has_exe or has_prelauncher):
+        return True
+    return hits >= 3
+
+
+# --- Platform helpers ---
+
+
+def _read_registry_values(
+    hive_name: str,
+    subkey: str,
+    value_names: Iterable[str],
+) -> dict[str, str]:
+    """Read string values from the Windows registry (empty dict off Windows)."""
+    if sys.platform != "win32":
+        return {}
+    try:
+        import winreg  # noqa: PLC0415  -- Windows-only stdlib module
+    except ImportError:
+        return {}
+    hives = {"HKCU": winreg.HKEY_CURRENT_USER, "HKLM": winreg.HKEY_LOCAL_MACHINE}
+    hive = hives.get(hive_name)
+    if hive is None:
+        return {}
+    out: dict[str, str] = {}
+    try:
+        with winreg.OpenKey(hive, subkey) as key:
+            for name in value_names:
+                try:
+                    value, _ = winreg.QueryValueEx(key, name)
+                except OSError:
+                    continue
+                if isinstance(value, str) and value:
+                    out[name] = value
+    except OSError:
+        return {}
+    return out
+
+
+def _windows_steam_roots() -> list[Path]:
+    roots: list[Path] = []
+    queries = [
+        ("HKCU", r"Software\Valve\Steam", ("SteamPath",)),
+        ("HKLM", r"SOFTWARE\WOW6432Node\Valve\Steam", ("InstallPath",)),
+        ("HKLM", r"SOFTWARE\Valve\Steam", ("InstallPath",)),
+    ]
+    for hive, subkey, names in queries:
+        for value in _read_registry_values(hive, subkey, names).values():
+            roots.append(Path(value))
+    return roots
+
+
+def _windows_rockstar_folders() -> list[Path]:
+    folders: list[Path] = []
+    queries = [
+        (
+            "HKLM",
+            r"SOFTWARE\WOW6432Node\Rockstar Games\Red Dead Redemption 2",
+            ("InstallFolder", "InstallLocation", "InstallDir"),
+        ),
+        (
+            "HKLM",
+            r"SOFTWARE\Rockstar Games\Red Dead Redemption 2",
+            ("InstallFolder", "InstallLocation", "InstallDir"),
+        ),
+        (
+            "HKCU",
+            r"Software\Rockstar Games\Red Dead Redemption 2",
+            ("InstallFolder", "InstallLocation", "InstallDir"),
+        ),
+        (
+            "HKLM",
+            r"SOFTWARE\WOW6432Node\Rockstar Games\Launcher",
+            ("InstallFolder", "InstallLocation"),
+        ),
+    ]
+    for hive, subkey, names in queries:
+        for value in _read_registry_values(hive, subkey, names).values():
+            candidate = Path(value)
+            folders.append(candidate)
+            folders.append(candidate / "Red Dead Redemption 2")
+    return folders
 
 
 # --- Search ---
 
 
-def _steam_libraries_from_config(config_path: Path) -> Iterator[Path]:
-    """Parse Steam's libraryfolders.vdf to extract every library path.
+def _unescape_vdf_path(raw: str) -> str:
+    return raw.replace("\\\\", "\\")
 
-    The file format is VDF (Valve Data Format), a key-value text format
-    with nested blocks. We don't need a full VDF parser — a regex for
-    `"path"` keys inside `LibraryFolders` blocks is enough.
-    """
+
+def _steam_libraries_from_config(config_path: Path) -> Iterator[Path]:
+    """Parse Steam's libraryfolders.vdf and yield every library path."""
     if not config_path.exists():
         return
     try:
@@ -147,111 +259,162 @@ def _steam_libraries_from_config(config_path: Path) -> Iterator[Path]:
     except OSError as exc:
         _LOG.warning("Could not read Steam config %s: %s", config_path, exc)
         return
-    # Match both VDF formats:
-    #   Modern: "path"  "C:\\some\\path"  (key inside a numbered block)
-    #   Legacy: "1"     "D:\\SteamLibrary"  (numbered key with path as value)
-    # We match "path" keys first, then any numbered key whose value looks
-    # like a path (contains a separator or drive letter).
+    # Modern format: "path"  "F:\\SteamLibrary"
+    found_any = False
     for match in re.finditer(r'"path"\s+"([^"]+)"', text):
-        yield Path(match.group(1))
-    # Legacy format: "<digit>" "<value>"  where value looks like a path
+        found_any = True
+        yield Path(_unescape_vdf_path(match.group(1)))
+    if found_any:
+        return
+    # Legacy format: "1"  "D:\\SteamLibrary" (value looks like a path)
     for match in re.finditer(r'"\d+"\s+"([^"]+)"', text):
-        val = match.group(1)
-        # Only treat as a path if it contains a path separator
-        if "\\" in val or "/" in val:
+        val = _unescape_vdf_path(match.group(1))
+        if "\\" in val or "/" in val or ":" in val:
             yield Path(val)
 
 
+def _path_key(path: Path) -> str:
+    """Case-insensitive identity key for de-duplicating candidate paths."""
+    try:
+        return os.path.normcase(str(path.resolve()))
+    except (OSError, RuntimeError):
+        return os.path.normcase(str(path))
+
+
+def _steam_roots() -> list[Path]:
+    roots: list[Path] = []
+    if sys.platform == "win32":
+        roots.extend(_windows_steam_roots())
+    roots.extend(_STEAM_DEFAULT_PATHS.get(sys.platform, []))
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        key = _path_key(root)
+        if key not in seen:
+            seen.add(key)
+            unique.append(root)
+    return unique
+
+
 def _find_in_steam() -> Iterator[InstallCandidate]:
-    """Search Steam library locations for RDR2."""
-    seen: set[Path] = set()
-    for steam_root in _STEAM_DEFAULT_PATHS.get(sys.platform, []):
+    """Search Steam libraries (default + additional) for RDR2."""
+    seen_paths: set[str] = set()
+    for steam_root in _steam_roots():
         if not steam_root.is_dir():
             continue
-        # Direct default install
-        subpath = _STEAM_RDR2_SUBPATH_WIN if sys.platform == "win32" else _STEAM_RDR2_SUBPATH_LINUX
-        candidate = steam_root / subpath
-        if candidate not in seen:
-            seen.add(candidate)
+        libraries: list[tuple[Path, bool]] = [(steam_root, True)]
+        vdf_path = steam_root / "steamapps" / "libraryfolders.vdf"
+        for lib in _steam_libraries_from_config(vdf_path):
+            libraries.append((lib, False))
+        # Legacy config.vdf location
+        legacy = steam_root / "config" / "config.vdf"
+        if legacy.is_file():
+            try:
+                text = legacy.read_text(encoding="utf-8", errors="replace")
+                for match in re.finditer(r'"BaseInstallFolder_\d+"\s+"([^"]+)"', text):
+                    libraries.append((Path(_unescape_vdf_path(match.group(1))), False))
+            except OSError:
+                pass
+
+        for lib, is_default in libraries:
+            candidate = normalize_install_path(lib / _STEAM_RDR2_SUBPATH)
+            key = _path_key(candidate)
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
             if candidate.is_dir():
                 yield InstallCandidate(
                     path=candidate,
-                    source="Steam default library",
+                    source="Steam default library" if is_default else "Steam additional library",
                     is_valid=is_valid_rdr2_install(candidate),
                 )
-        # Additional libraries from libraryfolders.vdf
-        vdf_path = steam_root / "steamapps" / "libraryfolders.vdf"
-        for lib in _steam_libraries_from_config(vdf_path):
-            for lib_candidate in [
-                lib / "steamapps" / "common" / "Red Dead Redemption 2",
-            ]:
-                if lib_candidate not in seen:
-                    seen.add(lib_candidate)
-                    if lib_candidate.is_dir():
-                        yield InstallCandidate(
-                            path=lib_candidate,
-                            source="Steam additional library",
-                            is_valid=is_valid_rdr2_install(lib_candidate),
-                        )
+
+
+def _epic_manifest_dirs() -> list[Path]:
+    return list(_EPIC_DEFAULT_PATHS.get(sys.platform, []))
+
+
+def _read_epic_manifest(manifest_path: Path) -> InstallCandidate | None:
+    """Parse one Epic ``.item`` manifest, returning a candidate for RDR2."""
+    try:
+        raw_text = manifest_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    data: dict[str, object] = {}
+    try:
+        loaded = json.loads(raw_text)
+    except json.JSONDecodeError:
+        loaded = None
+    if isinstance(loaded, dict):
+        data = loaded
+    display = str(data.get("DisplayName", ""))
+    app_name = str(data.get("AppName", ""))
+    combined = f"{display} {app_name}".lower()
+    name_matches = any(name in combined for name in _EPIC_RDR2_APP_NAMES) or (
+        _EPIC_RDR2_APP_NAME.lower() in raw_text.lower()
+    )
+    if not name_matches:
+        return None
+    location = data.get("InstallLocation")
+    if not isinstance(location, str) or not location:
+        match = re.search(r'"InstallLocation"\s*:\s*"([^"]+)"', raw_text)
+        if not match:
+            return None
+        location = match.group(1).replace("\\\\", "\\")
+    install_path = normalize_install_path(Path(location))
+    if not install_path.is_dir():
+        return None
+    return InstallCandidate(
+        path=install_path,
+        source="Epic Games Store manifest",
+        is_valid=is_valid_rdr2_install(install_path),
+    )
 
 
 def _find_in_epic() -> Iterator[InstallCandidate]:
     """Search Epic Games Store manifests for RDR2."""
-    for epic_root in _EPIC_DEFAULT_PATHS.get(sys.platform, []):
-        if not epic_root.is_dir():
+    for root in _epic_manifest_dirs():
+        if not root.is_dir():
             continue
-        manifests_dir = epic_root / _EPIC_MANIFEST_SUBDIR
-        if not manifests_dir.is_dir():
-            continue
-        for manifest_path in manifests_dir.glob("*.item"):
-            try:
-                text = manifest_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+        manifest_dirs = [root]
+        nested = root / "EpicGamesLauncher" / "Data" / "Manifests"
+        if nested.is_dir():
+            manifest_dirs.append(nested)
+        for manifests_dir in manifest_dirs:
+            if not manifests_dir.is_dir():
                 continue
-            if _EPIC_RDR2_APP_NAME.lower() not in text.lower():
-                continue
-            # Parse the InstallLocation from the manifest
-            match = re.search(r'"InstallLocation"\s*:\s*"([^"]+)"', text)
-            if not match:
-                continue
-            install_path = Path(match.group(1).replace("\\\\", "\\"))
-            if not install_path.is_dir():
-                continue
-            yield InstallCandidate(
-                path=install_path,
-                source="Epic Games Store manifest",
-                is_valid=is_valid_rdr2_install(install_path),
-            )
+            for manifest_path in manifests_dir.glob("*.item"):
+                candidate = _read_epic_manifest(manifest_path)
+                if candidate is not None:
+                    yield candidate
 
 
 def _find_in_rockstar() -> Iterator[InstallCandidate]:
-    """Search Rockstar Launcher for RDR2.
+    """Search Rockstar Launcher registry entries and default folders."""
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        for folder in _windows_rockstar_folders():
+            candidates.append(folder)
+            candidates.append(folder.parent / "Red Dead Redemption 2")
+    for default in _ROCKSTAR_DEFAULT_PATHS.get(sys.platform, []):
+        candidates.append(default)
+        candidates.append(default.parent / "Red Dead Redemption 2")
 
-    The Rockstar Launcher doesn't have a friendly manifest system. We
-    check common install paths and the launcher's own game library file.
-    """
-    for launcher_root in _ROCKSTAR_DEFAULT_PATHS.get(sys.platform, []):
-        if not launcher_root.is_dir():
+    # Common install location: the launcher usually lives in
+    # <Program Files>/Rockstar Games/Launcher and installs games into
+    # <Program Files>/Rockstar Games/<game> (covered above), but some users
+    # install to a custom drive referenced by the registry.
+    seen: set[str] = set()
+    for raw in candidates:
+        candidate = normalize_install_path(raw)
+        key = _path_key(candidate)
+        if key in seen:
             continue
-        # The launcher's "games" directory often contains RDR2
-        # at <launcher_exe>/../../Red Dead Redemption 2
-        for subpath in [
-            Path("../../Red Dead Redemption 2"),
-            Path("../../../Red Dead Redemption 2"),
-        ]:
-            candidate = (launcher_root / subpath).resolve()
-            if candidate.is_dir():
-                yield InstallCandidate(
-                    path=candidate,
-                    source="Rockstar Launcher (default)",
-                    is_valid=is_valid_rdr2_install(candidate),
-                )
-        # Some users have RDR2 inside the launcher directory itself
-        candidate = launcher_root / "Red Dead Redemption 2"
+        seen.add(key)
         if candidate.is_dir():
             yield InstallCandidate(
                 path=candidate,
-                source="Rockstar Launcher (sibling)",
+                source="Rockstar Launcher",
                 is_valid=is_valid_rdr2_install(candidate),
             )
 
@@ -260,18 +423,14 @@ def _find_in_rockstar() -> Iterator[InstallCandidate]:
 
 
 def find_all_candidates() -> list[InstallCandidate]:
-    """Search all known install locations and return every candidate found.
-
-    Returns candidates with `is_valid` set per `is_valid_rdr2_install()`.
-    The list is unsorted; the UI can sort by validity (valid first) then
-    by source.
-    """
+    """Return every RDR2 install candidate found, valid ones first."""
     candidates: list[InstallCandidate] = []
     for finder in (_find_in_steam, _find_in_epic, _find_in_rockstar):
         try:
             candidates.extend(finder())
         except Exception as exc:  # noqa: BLE001  -- best-effort search
             _LOG.warning("Install finder %s failed: %s", finder.__name__, exc)
+    candidates.sort(key=lambda c: (not c.is_valid, str(c.path).casefold()))
     return candidates
 
 
@@ -281,19 +440,15 @@ def find_valid_installs() -> list[InstallCandidate]:
 
 
 def best_guess_install() -> Path | None:
-    """Return the most likely RDR2 install path, or None if nothing found.
-
-    Prefers valid candidates in this order: Steam > Epic > Rockstar.
-    """
+    """Return the most likely RDR2 install path, or None if nothing found."""
     valid = find_valid_installs()
     if not valid:
         return None
-    # Sort by source priority
     priority = {
         "Steam default library": 0,
         "Steam additional library": 1,
         "Epic Games Store manifest": 2,
-        "Rockstar Launcher (default)": 3,
+        "Rockstar Launcher": 3,
     }
     valid.sort(key=lambda c: priority.get(c.source, 99))
     return valid[0].path
@@ -303,12 +458,14 @@ def best_guess_install() -> Path | None:
 
 
 def validate_user_path(path: Path) -> InstallCandidate:
-    """Validate a user-provided path (from the file dialog).
-
-    Returns an InstallCandidate with is_valid set appropriately, so the
-    UI can show "this is/isn't a valid RDR2 install" with the same shape
-    as auto-detected candidates.
-    """
+    """Validate a user-provided path (from the file dialog)."""
+    if is_network_path(path):
+        return InstallCandidate(
+            path=path,
+            source="User-selected",
+            is_valid=False,
+            notes="Network paths are not supported; pick a local drive",
+        )
     if not path.exists():
         return InstallCandidate(
             path=path,
@@ -316,16 +473,24 @@ def validate_user_path(path: Path) -> InstallCandidate:
             is_valid=False,
             notes="Path does not exist",
         )
-    if not path.is_dir():
+    normalized = normalize_install_path(path)
+    if is_network_path(normalized):
         return InstallCandidate(
-            path=path,
+            path=normalized,
+            source="User-selected",
+            is_valid=False,
+            notes="Network paths are not supported; pick a local drive",
+        )
+    if not normalized.is_dir():
+        return InstallCandidate(
+            path=normalized,
             source="User-selected",
             is_valid=False,
             notes="Path is not a directory",
         )
-    is_valid = is_valid_rdr2_install(path)
+    is_valid = is_valid_rdr2_install(normalized)
     return InstallCandidate(
-        path=path,
+        path=normalized,
         source="User-selected",
         is_valid=is_valid,
         notes="" if is_valid else "Directory does not look like an RDR2 install",
@@ -336,13 +501,11 @@ def validate_user_path(path: Path) -> InstallCandidate:
 
 
 def diagnostics() -> dict[str, object]:
-    """Return diagnostic info useful for the 'why isn't RDR2 found?' UI.
-
-    Reports which search locations were checked and which yielded results.
-    """
+    """Return diagnostic info useful for the 'why isn't RDR2 found?' UI."""
     return {
         "platform": sys.platform,
         "python_version": platform.python_version(),
+        "steam_roots": [str(p) for p in _steam_roots()],
         "steam_defaults": [str(p) for p in _STEAM_DEFAULT_PATHS.get(sys.platform, [])],
         "epic_defaults": [str(p) for p in _EPIC_DEFAULT_PATHS.get(sys.platform, [])],
         "rockstar_defaults": [str(p) for p in _ROCKSTAR_DEFAULT_PATHS.get(sys.platform, [])],
