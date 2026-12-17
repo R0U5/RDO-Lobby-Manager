@@ -32,7 +32,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from rdo_lobby_manager.config.paths import crypto_key_file
+from rdo_lobby_manager.config import paths as app_paths
 from rdo_lobby_manager.util.atomic_write import atomic_write_bytes
 from rdo_lobby_manager.util.log import get_logger
 
@@ -138,7 +138,7 @@ def _get_fernet() -> Fernet:
 
     Cached so the key is only read from disk once per process.
     """
-    path = crypto_key_file()
+    path = app_paths.crypto_key_file()
     master = _read_or_create_key_file(path)
     derived = _derive_fernet_key(master)
     return Fernet(derived)

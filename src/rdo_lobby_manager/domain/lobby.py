@@ -1,4 +1,4 @@
-'''Lobby — the core domain object.
+"""Lobby — the core domain object.
 
 A Lobby represents a saved private-lobby configuration that can be applied to
 the RDR2 startup.meta file. It has a name (used as the filename), a passphrase
@@ -7,7 +7,7 @@ the RDR2 startup.meta file. It has a name (used as the filename), a passphrase
 This module's job is to enforce invariants that the original Qt6 tool left
 unprotected, so a Lobby object is *always* safe to serialize, write to disk,
 or pass to the meta-file writer without re-validation.
-'''
+"""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ PASSPHRASE_MAX_LEN = 256
 # Schema version. Bump on any change to on-disk format.
 SCHEMA_VERSION = 2
 
+
 # Filename safety. We restrict the character set rather than try to escape
 # bad characters, because the latter opens the door to spoofing (e.g. names
 # that look identical under Unicode normalization).
@@ -45,32 +46,40 @@ def _is_allowed_name_char(ch: str) -> bool:
     cat = unicodedata.category(ch)
     return cat.startswith("L") or cat.startswith("N")
 
+
 # Strict subset of disallowed characters shown to users in error messages.
 _DISALLOWED_NAME_CHARS_HINT = '/ \\ : * ? " < > | and control characters'
 
 # A name that is all-whitespace, or contains only dots, is reserved
 # (matches Windows reserved names: CON, PRN, AUX, NUL, COM1-9, LPT1-9).
-_WINDOWS_RESERVED = frozenset({
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-})
+_WINDOWS_RESERVED = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 # --- Exceptions ---
+
 
 class LobbyError(ValueError):
     """Base class for Lobby validation errors."""
 
+
 class InvalidLobbyNameError(LobbyError):
     """The lobby name failed validation."""
+
 
 class InvalidPassphraseError(LobbyError):
     """The passphrase failed validation."""
 
+
 # --- The dataclass ---
+
 
 @dataclass(frozen=True, slots=True)
 class Lobby:
@@ -84,7 +93,8 @@ class Lobby:
         created_at: UTC timestamp of when the lobby was first created.
         modified_at: UTC timestamp of the last modification.
         notes: optional freeform field for the user (no constraints).
-        max_players: maximum number of players allowed (1‑32). Default 1 (solo).
+        lobby_number: the original tool's "lobby number" (1-32, default 1).
+            Friends must use the same lobby number to land in the same lobby.
     """
 
     name: str
@@ -92,16 +102,21 @@ class Lobby:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     modified_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     notes: str = ""
-    max_players: int = 1
+    lobby_number: int = 1
 
     def __post_init__(self) -> None:
         # Validate each field before the frozen instance is created.
         normalized_name = _validate_name(self.name)
         normalized_pass = _validate_passphrase(self.passphrase)
-        normalized_max = _validate_max_players(self.max_players)
+        normalized_number = _validate_lobby_number(self.lobby_number)
         object.__setattr__(self, "name", normalized_name)
         object.__setattr__(self, "passphrase", normalized_pass)
-        object.__setattr__(self, "max_players", normalized_max)
+        object.__setattr__(self, "lobby_number", normalized_number)
+
+    @property
+    def max_players(self) -> int:
+        """Deprecated alias for :attr:`lobby_number` (v2.0 alpha name)."""
+        return self.lobby_number
 
     # --- File path helpers ---
 
@@ -127,6 +142,7 @@ class Lobby:
         name: str | None = None,
         passphrase: str | None = None,
         notes: str | None = None,
+        lobby_number: int | None = None,
         max_players: int | None = None,
     ) -> Lobby:
         """Return a new Lobby with the specified fields updated.
@@ -136,17 +152,20 @@ class Lobby:
         new_name = name if name is not None else self.name
         new_pass = passphrase if passphrase is not None else self.passphrase
         new_notes = notes if notes is not None else self.notes
-        new_max = max_players if max_players is not None else self.max_players
+        requested_number = lobby_number if lobby_number is not None else max_players
+        new_number = requested_number if requested_number is not None else self.lobby_number
         return Lobby(
             name=new_name,
             passphrase=new_pass,
             created_at=self.created_at,
             modified_at=datetime.now(UTC),
             notes=new_notes,
-            max_players=new_max,
+            lobby_number=new_number,
         )
 
+
 # --- Validators (private) ---
+
 
 def _validate_name(raw: str) -> str:
     """Normalize and validate a lobby name. Raises InvalidLobbyNameError on failure.
@@ -178,17 +197,15 @@ def _validate_name(raw: str) -> str:
         raise InvalidLobbyNameError(f"Invalid lobby name {nfc!r}: reserved path component.")
     return nfc
 
-def _validate_max_players(raw: int) -> int:
-    """Validate max_players is within 1‑32 inclusive.
 
-    Raises:
-        ValueError: if out of range.
-    """
-    if not isinstance(raw, int):
-        raise ValueError(f"max_players must be an int, got {type(raw).__name__}")
+def _validate_lobby_number(raw: int) -> int:
+    """Validate lobby_number is within 1-32 inclusive."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise LobbyError(f"Lobby number must be an integer, got {type(raw).__name__}")
     if not (1 <= raw <= 32):
-        raise ValueError("max_players must be between 1 and 32 inclusive")
+        raise LobbyError("Lobby number must be between 1 and 32 inclusive.")
     return raw
+
 
 def _validate_passphrase(raw: str) -> str:
     """Validate a lobby passphrase. Raises InvalidPassphraseError on failure."""
@@ -201,8 +218,15 @@ def _validate_passphrase(raw: str) -> str:
             f"Passphrase exceeds {PASSPHRASE_MAX_LEN} characters. Got {len(raw)}. "
             "This limit exists to keep the meta file within the size range the game engine accepts."
         )
-    for char in ("\n", "\r", "\x00"):
-        if char in raw:
-            display = {chr(10): "newline", chr(13): "carriage return", chr(0): "NUL"}.get(char, repr(char))
+    if "--" in raw:
+        raise InvalidPassphraseError(
+            "Passphrase cannot contain '--' (it is written into an XML comment in startup.meta)."
+        )
+    for char in raw:
+        code = ord(char)
+        if code < 0x20 or code == 0x7F:
+            display = {chr(10): "newline", chr(13): "carriage return", chr(0): "NUL"}.get(
+                char, f"control character U+{code:04X}"
+            )
             raise InvalidPassphraseError(f"Passphrase cannot contain {display} characters.")
     return raw

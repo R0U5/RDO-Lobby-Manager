@@ -5,11 +5,15 @@ while the game was running. On Windows, file locking *might* prevent
 the write (depending on how RDR2 opens the file), but on Linux/Proton
 the write would succeed and the game's cached config would be wrong.
 
-We check for the RDR2 process by name. On Windows we look for `RDR2.exe`;
-on Linux/Proton we look for `RDR2` or the Proton wrapper process. The
-check is best-effort: if we can't determine the process list (permissions,
-platform differences), we err on the side of caution and return True
-("is running") so the UI shows a warning rather than silently writing.
+We check for the RDR2 process by name. On Windows we look for `RDR2.exe`
+or Rockstar's `PlayRDR2.exe` pre-launcher; on Linux/Proton we look for
+`RDR2`. Launchers (Steam, Rockstar Games Launcher, generic `launcher.exe`)
+are deliberately *not* treated as the game -- they are often running in the
+background and blocking on them made applying impossible.
+
+The check is best-effort: if the process list can't be determined we log a
+warning and return False (not running) rather than blocking the write
+forever.
 """
 
 from __future__ import annotations
@@ -26,13 +30,9 @@ _RDR2_PROCESS_NAMES: frozenset[str] = frozenset(
     {
         # Windows
         "rdr2.exe",
-        "playrdr2.exe",  # Rockstar's pre-launcher
-        # Linux/Proton — the game binary is named "RDR2" under Proton,
-        # but the actual process might be the Proton wrapper.
+        "playrdr2.exe",  # Rockstar's pre-launcher for the game
+        # Linux/Proton
         "rdr2",
-        # Rockstar Launcher itself (if running, RDR2 might be too)
-        "rockstarstarlauncher.exe",
-        "launcher.exe",  # Generic but common for Rockstar
     }
 )
 
@@ -112,25 +112,24 @@ def _get_process_names_posix() -> list[str]:
 
 
 def is_rdr2_running() -> bool:
-    """Return True if RDR2 (or the Rockstar Launcher) appears to be running.
+    """Return True if RDR2 appears to be running.
 
-    Best-effort: if the process list can't be determined, returns True
-    (cautious — the UI should warn the user rather than silently write).
+    Best-effort: if the process list can't be determined, returns False and
+    logs a warning so the write is not blocked forever.
     """
     names = _get_process_names()
     if not names:
-        # Can't determine — be cautious
-        _LOG.warning("Could not determine process list; assuming RDR2 might be running")
-        return True
+        _LOG.warning("Could not determine process list; assuming RDR2 is not running")
+        return False
 
     running = any(_matches_rdr2(name) for name in names)
     if running:
-        _LOG.info("RDR2 or Rockstar Launcher is running")
+        _LOG.info("RDR2 is running")
     return running
 
 
 def _matches_rdr2(process_name: str) -> bool:
-    """Return True if a process name matches RDR2 or the Rockstar Launcher."""
+    """Return True if a process name matches the game or its pre-launcher."""
     return process_name.lower() in _RDR2_PROCESS_NAMES
 
 

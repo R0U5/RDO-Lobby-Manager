@@ -21,13 +21,14 @@ on first read (see migrations.py).
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
 from rdo_lobby_manager.config import crypto
-from rdo_lobby_manager.config.paths import lobby_store_dir
+from rdo_lobby_manager.config import paths as app_paths
 from rdo_lobby_manager.domain.lobby import (
     SCHEMA_VERSION,
     Lobby,
@@ -52,7 +53,10 @@ _LOG = get_logger(__name__)
 # --- Filename safety ---
 
 
-def lobby_path(name: str) -> Path:
+_TRASH_NAME_RE = re.compile(r"^(?P<name>.+)\.(\d{8}T\d{12})(?:-(?P<counter>\d+))?\.lobby$")
+
+
+def lobby_path(name: str, root: Path | None = None) -> Path:
     """Return the absolute path to a lobby file given its name.
 
     Uses Lobby.to_filename() to ensure the path component is safe.
@@ -61,7 +65,8 @@ def lobby_path(name: str) -> Path:
     # Construct a temporary Lobby to get the validated filename. We never
     # store this object, so the passphrase is irrelevant.
     tmp = Lobby(name=name, passphrase=".")  # noqa: S106  -- placeholder, not a secret
-    return lobby_store_dir() / tmp.to_filename()
+    base = root if root is not None else app_paths.lobby_store_dir()
+    return base / tmp.to_filename()
 
 
 # --- The store ---
@@ -71,19 +76,19 @@ class LobbyStore:
     """CRUD over the user's encrypted lobby files.
 
     A LobbyStore is bound to a single directory. The default directory is
-    resolved from `paths.lobby_store_dir()` at construction time, so tests
+    resolved from `paths.app_paths.lobby_store_dir()` at construction time, so tests
     using `isolated_data_dir` get an isolated store automatically.
     """
 
     def __init__(self, root: Path | None = None) -> None:
-        self.root: Path = root or lobby_store_dir()
+        self.root: Path = root or app_paths.lobby_store_dir()
         self.root.mkdir(parents=True, exist_ok=True)
 
     # --- Read ---
 
     def list_names(self) -> list[str]:
-        """Return the names of all lobbies in the store, sorted alphabetically."""
-        return sorted(self._iter_names())
+        """Return the names of all lobbies in the store, sorted case-insensitively."""
+        return sorted(self._iter_names(), key=str.casefold)
 
     def _iter_names(self) -> Iterator[str]:
         """Yield every lobby name in the store, silently skipping non-.lobby files."""
@@ -99,13 +104,14 @@ class LobbyStore:
     def list(self) -> list[Lobby]:
         """Return all lobbies, fully decoded (incl. decrypted passphrases)."""
         out: list[Lobby] = []
-        for path in sorted(self.root.iterdir()):
+        for path in self.root.iterdir():
             if not path.is_file() or path.suffix != ".lobby":
                 continue
             try:
                 out.append(self._read_one(path))
             except LobbyStoreCorruptError as exc:
                 _LOG.warning("Skipping corrupt lobby file %s: %s", path, exc)
+        out.sort(key=lambda lobby: lobby.name.casefold())
         return out
 
     def get(self, name: str) -> Lobby:
@@ -120,8 +126,8 @@ class LobbyStore:
         return self._path_for(name).exists()
 
     def _path_for(self, name: str) -> Path:
-        """Resolve a lobby name to a path. Validates the name first."""
-        return lobby_path(name) if name else lobby_store_dir()  # noqa: FURB181
+        """Resolve a lobby name to a path inside this store. Validates the name first."""
+        return lobby_path(name, self.root)
 
     def _read_one(self, path: Path) -> Lobby:
         """Read and decode one .lobby file. Handles v1 and v2 formats."""
@@ -176,14 +182,15 @@ class LobbyStore:
         # data we treat that as corruption rather than a validation error
         # to make the recovery path explicit.
         try:
-            max_players = int(data.get("max_players", 1))
+            raw_number = data.get("lobby_number", data.get("max_players", 1))
+            lobby_number = int(raw_number)
             return Lobby(
                 name=name,
                 passphrase=plaintext,
                 created_at=created_at,
                 modified_at=modified_at,
                 notes=notes,
-                max_players=max_players,
+                lobby_number=lobby_number,
             )
         except LobbyError as exc:
             raise LobbyStoreCorruptError(f"{path}: stored lobby is invalid: {exc}") from exc
@@ -230,8 +237,12 @@ class LobbyStore:
             return None
         trash = self.root / ".trash"
         trash.mkdir(exist_ok=True)
-        timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+        timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
         dest = trash / f"{path.stem}.{timestamp}.lobby"
+        counter = 1
+        while dest.exists():
+            dest = trash / f"{path.stem}.{timestamp}-{counter}.lobby"
+            counter += 1
         shutil.move(str(path), str(dest))
         _LOG.info("Deleted lobby %r (moved to %s)", name, dest)
         return dest
@@ -247,10 +258,14 @@ class LobbyStore:
         """
         if not path.exists():
             raise LobbyNotFoundError(f"Trash file {path} no longer exists")
-        # Trash filename: "MyLobby.20260902T181336.lobby" -> stem = "MyLobby.20260902T181336"
-        # Split on "." to recover the original name (first segment).
-        original_name = path.stem.split(".", 1)[0]
-        dest = self._path_for(original_name)
+        match = _TRASH_NAME_RE.match(path.name)
+        # Legacy trash filenames lack the microsecond stamp; fall back to the
+        # first dot-separated segment for those.
+        original_name = match.group("name") if match else path.stem.split(".", 1)[0]
+        try:
+            dest = self._path_for(original_name)
+        except LobbyError:
+            dest = self.root / f"{original_name}-restored.lobby"
         if dest.exists():
             i = 1
             while True:
@@ -261,6 +276,22 @@ class LobbyStore:
                 i += 1
         shutil.move(str(path), str(dest))
         _LOG.info("Restored lobby from trash to %s", dest)
+
+    def list_trash(self) -> list[Path]:
+        """Return trashed lobby files, most recently deleted first."""
+        trash = self.root / ".trash"
+        if not trash.is_dir():
+            return []
+        files = [p for p in trash.iterdir() if p.is_file() and p.suffix == ".lobby"]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return files
+
+    def trash_original_name(self, path: Path) -> str:
+        """Recover the original lobby name from a trash file path."""
+        match = _TRASH_NAME_RE.match(path.name)
+        if match:
+            return match.group("name")
+        return path.stem.split(".", 1)[0]
 
     def rename(self, old_name: str, new_lobby: Lobby) -> None:
         """Rename `old_name` to `new_lobby.name`. Both files are involved.
@@ -298,7 +329,9 @@ class LobbyStore:
             "created_at": lobby.created_at.isoformat(),
             "modified_at": lobby.modified_at.isoformat(),
             "notes": lobby.notes,
-            "max_players": lobby.max_players,
+            "lobby_number": lobby.lobby_number,
+            # Keep the old key as well so v2.0 alpha builds can still read it.
+            "max_players": lobby.lobby_number,
         }
         text = json.dumps(payload, indent=2, ensure_ascii=False)
         atomic_write_text(path, text + "\n", encoding="utf-8", newline="\n")

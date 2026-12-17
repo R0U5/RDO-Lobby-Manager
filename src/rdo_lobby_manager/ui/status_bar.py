@@ -1,135 +1,111 @@
-"""Status bar — bottom row of the main window.
-
-Shows the current operational status (RDR2 install, lobby count,
-meta-file state) plus a one-line status message that the controller
-updates after every action.
-"""
+"""Bottom status bar: last action message, error colouring and quick Undo."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import customtkinter as ctk
 
+from rdo_lobby_manager import __version__
 from rdo_lobby_manager.app import AppController
+from rdo_lobby_manager.ui.theme import COLORS, font
 
 
 class StatusBar(ctk.CTkFrame):
-    """Color-coded status indicators + transient message line.
-
-    Indicators (left to right):
-        • RDR2 install path configured (yes/no, green/gray)
-        • Saved lobby count
-        • Current meta file state (private lobby / default)
-
-    Message line: last action result. Methods `show_*` set it; it
-    doesn't auto-clear because persistent feedback is more useful
-    than auto-clearing feedback for an offline tool like this.
-    """
+    """One-line feedback area with an optional Undo button."""
 
     def __init__(
         self,
-        master: ctk.CTk,
+        master: ctk.CTkFrame,
         *,
         controller: AppController,
     ) -> None:
-        super().__init__(master)
+        super().__init__(
+            master,
+            fg_color=COLORS["sidebar"],
+            corner_radius=0,
+            height=44,
+        )
         self._controller = controller
+        self._undo_callback: Callable[[], None] | None = None
 
-        self.grid_columnconfigure(0, weight=1)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_propagate(False)
 
-        indicator_row = ctk.CTkFrame(self, fg_color="transparent")
-        indicator_row.grid(row=0, column=0, padx=10, pady=(5, 0), sticky="ew")
-        indicator_row.grid_columnconfigure((0, 1, 2), weight=1)
-
-        self._install_label = ctk.CTkLabel(
-            indicator_row, text="RDR2: ?", anchor="w"
+        self._dot = ctk.CTkLabel(
+            self,
+            text="●",
+            font=font(10),
+            text_color=COLORS["text_dim"],
+            width=14,
         )
-        self._install_label.grid(row=0, column=0, padx=5, sticky="w")
-
-        self._lobby_count_label = ctk.CTkLabel(
-            indicator_row, text="Lobbies: 0", anchor="w"
-        )
-        self._lobby_count_label.grid(row=0, column=1, padx=5, sticky="w")
-
-        self._meta_label = ctk.CTkLabel(
-            indicator_row, text="Meta: ?", anchor="w"
-        )
-        self._meta_label.grid(row=0, column=2, padx=5, sticky="w")
+        self._dot.grid(row=0, column=0, padx=(18, 6), pady=10, sticky="w")
 
         self._message_label = ctk.CTkLabel(
             self,
             text="Ready.",
             anchor="w",
-            text_color=("gray40", "gray60"),
-            wraplength=900,
+            font=font(12),
+            text_color=COLORS["text_muted"],
         )
-        self._message_label.grid(row=1, column=0, padx=10, pady=(2, 5), sticky="ew")
+        self._message_label.grid(row=0, column=1, padx=(0, 8), pady=10, sticky="ew")
+
+        self._undo_button = ctk.CTkButton(
+            self,
+            text="Undo",
+            width=74,
+            height=28,
+            corner_radius=8,
+            font=font(12, "bold"),
+            fg_color=COLORS["surface_alt"],
+            hover_color=COLORS["surface_hover"],
+            text_color=COLORS["text"],
+            command=self._on_undo,
+        )
+
+        self._version_label = ctk.CTkLabel(
+            self,
+            text=f"v{__version__}",
+            font=font(11),
+            text_color=COLORS["text_dim"],
+        )
+        self._version_label.grid(row=0, column=3, padx=(6, 18), pady=10, sticky="e")
 
     # --- Public API ---
 
     def refresh(self) -> None:
-        """Re-pull the controller's status dict and update indicators."""
-        status = self._controller.get_status()
+        """Kept for compatibility; the dashboard renders live status."""
 
-        # RDR2 install
-        if status["rdr2_configured"]:
-            path = status["rdr2_path"]
-            display = path if len(path) <= 60 else f"…{path[-57:]}"
-            self._install_label.configure(
-                text=f"RDR2: {display}",
-                text_color=("#1f7a1f", "#7fe57f"),
-            )
-        else:
-            self._install_label.configure(
-                text="RDR2: not configured",
-                text_color=("gray50", "gray60"),
-            )
-
-        # Lobby count
-        count = status["lobby_count"]
-        self._lobby_count_label.configure(
-            text=f"Lobbies: {count}",
-            text_color=("gray10", "gray90"),
-        )
-
-        # Meta file state
-        if status["rdr2_configured"]:
-            if status["meta_has_lobby"]:
-                self._meta_label.configure(
-                    text="Meta: private lobby active",
-                    text_color=("#8a4b00", "#ffb84d"),
-                )
-            elif status["meta_is_default"]:
-                self._meta_label.configure(
-                    text="Meta: public (default)",
-                    text_color=("#1f7a1f", "#7fe57f"),
-                )
-            else:
-                self._meta_label.configure(
-                    text="Meta: unknown state",
-                    text_color=("gray50", "gray60"),
-                )
-        else:
-            self._meta_label.configure(
-                text="Meta: —",
-                text_color=("gray50", "gray60"),
-            )
-
-    # --- Message helpers ---
+    def _set(self, msg: str, color: str) -> None:
+        self._message_label.configure(text=msg, text_color=COLORS["text"])
+        self._dot.configure(text_color=color)
 
     def show_info(self, msg: str) -> None:
-        self._message_label.configure(text=msg, text_color=("gray10", "gray90"))
+        self._set(msg, COLORS["info"])
 
     def show_success(self, msg: str) -> None:
-        self._message_label.configure(
-            text=msg, text_color=("#1f7a1f", "#7fe57f")
-        )
+        self._set(msg, COLORS["success"])
 
     def show_warning(self, msg: str) -> None:
-        self._message_label.configure(
-            text=msg, text_color=("#8a4b00", "#ffb84d")
-        )
+        self._set(msg, COLORS["warning"])
 
     def show_error(self, msg: str) -> None:
-        self._message_label.configure(
-            text=msg, text_color=("#a40000", "#ff6b6b")
-        )
+        self._set(msg, COLORS["danger"])
+
+    def show_undo(self, msg: str, callback: Callable[[], None]) -> None:
+        """Show a neutral message with an Undo button."""
+        self._undo_callback = callback
+        self._set(msg, COLORS["info"])
+        self._undo_button.grid(row=0, column=2, padx=(0, 4), pady=8, sticky="e")
+
+    def hide_undo(self) -> None:
+        self._undo_callback = None
+        self._undo_button.grid_forget()
+
+    # --- Internals ---
+
+    def _on_undo(self) -> None:
+        callback = self._undo_callback
+        self.hide_undo()
+        if callback is not None:
+            callback()

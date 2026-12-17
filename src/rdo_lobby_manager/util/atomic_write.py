@@ -65,6 +65,9 @@ def atomic_write_text(
             tmp.flush()
             os.fsync(tmp.fileno())
         except BaseException:
+            # Close the handle first: on Windows an open file cannot be deleted,
+            # and a failed unlink would mask the original error.
+            tmp.close()
             Path(tmp.name).unlink(missing_ok=True)
             raise
     Path(tmp.name).replace(target)
@@ -94,6 +97,9 @@ def atomic_write_bytes(target: Path, content: bytes | Iterable[bytes]) -> None:
             tmp.flush()
             os.fsync(tmp.fileno())
         except BaseException:
+            # Close the handle first: on Windows an open file cannot be deleted,
+            # and a failed unlink would mask the original error.
+            tmp.close()
             Path(tmp.name).unlink(missing_ok=True)
             raise
     Path(tmp.name).replace(target)

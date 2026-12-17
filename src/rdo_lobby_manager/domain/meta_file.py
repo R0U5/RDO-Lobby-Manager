@@ -1,60 +1,71 @@
-"""RDR2 startup.meta file reader/writer with content-hash detection.
+"""RDR2 private-lobby files: ``startup.meta`` + ``boot_launcher_flow.ymt``.
 
-Fixes B16 and B17 from the decompilation:
+The RDO private-lobby workaround (the one used by the community
+``private-session`` scripts and by Faidh's original RDO Lobby Manager) works
+like this:
 
-  B16: The original Qt6 tool compared the meta file's content against a
-       static byte array baked into the binary at compile time. If Rockstar
-       patched the meta file in a game update, the comparison broke silently
-       and "Go Public" could restore content that no longer matched the
-       current game. We replace this with a content hash that's captured
-       dynamically — on first use with a new install, we hash whatever
-       pristine content is there and remember that as the baseline.
+1. ``<RDR2>/x64/data/startup.meta`` is replaced with a fixed XML data-file
+   manifest that adds one extra entry registering ``boot_launcher_flow``.
+2. ``<RDR2>/x64/boot_launcher_flow.ymt`` is written with a boot-flow graph
+   that jumps straight to the account picker.
+3. The shared lobby passphrase is appended to ``startup.meta`` as an XML
+   comment: ``<!-- my-passphrase -->``. The game hashes all data files at
+   launch; only players whose files produce the same hash are matched into
+   the same lobby.
 
-  B17: The original tool's QString::indexOf comparisons failed on Windows
-       files written with CRLF line endings (QTextStream::readLine on Windows
-       strips \\n but not \\r). We normalize line endings to \\n on read and
-       write \\n on output. The game itself accepts either, since both
-       the file format and RAGE engine's parser are LF-tolerant.
+An optional extra comment (``<!-- rdo-lobby:number=N;unique=U -->``) lets
+friends pick a different "lobby number" / extra uniqueness so two groups can
+use the same passphrase without landing in the same session. With the
+defaults (number 1, uniqueness 0) the output is byte-compatible with the
+community script.
 
-File format (inferred from the decompilation + a working install):
+Going public means restoring whatever was there before the first apply
+(``startup.meta`` is deleted if the install originally had none -- the game
+recreates its default at launch) and removing ``boot_launcher_flow.ymt``.
 
-  <many lines, often XML-ish fragments for RAGE engine>
-  <when a private lobby is configured, the tool appends or modifies lines>
-  pass=<passphrase>
-  lines=<n>
-  <more content>
-
-The exact prefix/structure beyond `pass=` and `lines=` is private to the
-RAGE engine. We treat the meta file as opaque text we can read, hash, and
-write back. The default state is whatever pristine content we see on first
-inspection of a new install.
+All original files are backed up (per install) before the first write and are
+never overwritten afterwards. Files are written atomically with CRLF line
+endings, matching the real game files.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import json
 import re
-from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from rdo_lobby_manager.util.atomic_write import atomic_write_text
+from rdo_lobby_manager.domain.meta_templates import (
+    BOOT_LAUNCHER_FLOW_TEMPLATE,
+    STARTUP_META_TEMPLATE,
+)
+from rdo_lobby_manager.util.atomic_write import atomic_write_bytes, atomic_write_text
 from rdo_lobby_manager.util.log import get_logger
 
 _LOG = get_logger(__name__)
 
+# Subpaths inside the RDR2 install root.
+META_SUBPATH = Path("x64/data/startup.meta")
+BOOT_FLOW_SUBPATH = Path("x64/boot_launcher_flow.ymt")
+# Old backup file name used by the original Qt tool (and early v2 builds).
+LEGACY_BACKUP_NAME = "startup.meta.original"
 
-# The two keys that the original tool's `pass=` / `lines=` style format uses.
-# We treat these as known but we don't assume the file is *only* these keys —
-# the meta file contains RAGE engine config that we must not destroy.
-_KNOWN_KEYS = frozenset({"pass", "lines"})
+# Marker that identifies a startup.meta written by this tool / the private
+# session trick. The pristine game file does not reference boot_launcher_flow.
+CUSTOM_TEMPLATE_MARKER = "boot_flow/boot_launcher_flow"
+BOOT_FLOW_MARKER = "rage__fwuiFlowBlock"
 
-# Match "key=value" lines, anchored at start of line, terminating at end.
-# The original Qt6 tool used QString::indexOf, which finds the substring
-# anywhere; we use line-anchored matching to be stricter and avoid false
-# positives inside XML fragments.
-_KV_RE = re.compile(r"^(pass|lines)=(.*)$", re.MULTILINE)
+# Trailing XML comments appended after the root element.
+_PASSPHRASE_COMMENT_RE = re.compile(r"^<!-- (.*?) -->\s*$")
+_META_COMMENT_RE = re.compile(r"^<!-- rdo-lobby:number=(\d+);unique=(\d+) -->\s*$")
+
+MIN_LOBBY_NUMBER = 1
+MAX_LOBBY_NUMBER = 32
+MIN_EXTRA_UNIQUENESS = 0
+MAX_EXTRA_UNIQUENESS = 10
 
 
 # --- Exceptions ---
@@ -65,11 +76,85 @@ class MetaFileError(Exception):
 
 
 class MetaFileNotFoundError(MetaFileError):
-    """The meta file doesn't exist at the expected path."""
+    """The meta file (or its parent directory) doesn't exist."""
 
 
 class MetaFileUnreadableError(MetaFileError):
     """The meta file exists but couldn't be read or parsed."""
+
+
+class UnsafePassphraseError(MetaFileError, ValueError):
+    """The passphrase cannot be embedded safely in an XML comment."""
+
+
+# --- Passphrase / token helpers ---
+
+
+def validate_xml_comment_text(passphrase: str) -> None:
+    """Raise UnsafePassphraseError if ``passphrase`` breaks an XML comment.
+
+    XML comments may not contain ``--`` and may not contain control
+    characters. We also add padding spaces inside the comment (``<!-- x -->``)
+    so a trailing ``-`` is harmless.
+    """
+    if not isinstance(passphrase, str) or not passphrase:
+        raise UnsafePassphraseError("Passphrase cannot be empty.")
+    if "--" in passphrase:
+        raise UnsafePassphraseError(
+            "Passphrase cannot contain '--' (not allowed inside an XML comment)."
+        )
+    for ch in passphrase:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            raise UnsafePassphraseError("Passphrase cannot contain newlines or control characters.")
+
+
+def build_token(passphrase: str, lobby_number: int = 1, extra_uniqueness: int = 0) -> str:
+    """Return the LF-separated XML comment token appended to startup.meta.
+
+    The first line is always ``<!-- <passphrase> -->`` so the default output
+    matches the community private-session script exactly. A second metadata
+    comment is added only when a non-default lobby number or extra uniqueness
+    is selected.
+    """
+    validate_xml_comment_text(passphrase)
+    if not MIN_LOBBY_NUMBER <= lobby_number <= MAX_LOBBY_NUMBER:
+        raise ValueError(f"lobby_number must be between {MIN_LOBBY_NUMBER} and {MAX_LOBBY_NUMBER}")
+    if not MIN_EXTRA_UNIQUENESS <= extra_uniqueness <= MAX_EXTRA_UNIQUENESS:
+        raise ValueError(
+            f"extra_uniqueness must be between {MIN_EXTRA_UNIQUENESS} and {MAX_EXTRA_UNIQUENESS}"
+        )
+    lines = [f"<!-- {passphrase} -->"]
+    if lobby_number != 1 or extra_uniqueness != 0:
+        lines.append(f"<!-- rdo-lobby:number={lobby_number};unique={extra_uniqueness} -->")
+    return "\n".join(lines)
+
+
+def render_startup_meta(passphrase: str, lobby_number: int = 1, extra_uniqueness: int = 0) -> str:
+    """Return the full LF-normalized startup.meta content for a lobby."""
+    token = build_token(passphrase, lobby_number, extra_uniqueness)
+    return f"{STARTUP_META_TEMPLATE}\n{token}\n"
+
+
+def render_boot_launcher_flow() -> str:
+    """Return the LF-normalized boot_launcher_flow.ymt content."""
+    return f"{BOOT_LAUNCHER_FLOW_TEMPLATE}\n"
+
+
+def render_startup_meta_bytes(
+    passphrase: str, lobby_number: int = 1, extra_uniqueness: int = 0
+) -> bytes:
+    """Return CRLF-encoded UTF-8 bytes for startup.meta."""
+    return (
+        render_startup_meta(passphrase, lobby_number, extra_uniqueness)
+        .replace("\n", "\r\n")
+        .encode("utf-8")
+    )
+
+
+def render_boot_launcher_flow_bytes() -> bytes:
+    """Return CRLF-encoded UTF-8 bytes for boot_launcher_flow.ymt."""
+    return render_boot_launcher_flow().replace("\n", "\r\n").encode("utf-8")
 
 
 # --- Data types ---
@@ -77,69 +162,135 @@ class MetaFileUnreadableError(MetaFileError):
 
 @dataclass(frozen=True, slots=True)
 class MetaFile:
-    """An in-memory representation of the RDR2 startup.meta file.
+    """Parsed view of a ``startup.meta`` file.
 
-    `content` is the normalized (LF-line-ending) file body.
-    `sha256` is a fingerprint for "is this the default state?" comparisons.
-    `key_values` is the subset of `key=value` lines we recognize.
-
-    The class is frozen so we can use it as a dict key / set member, and so
-    mutations require going through `MetaFileStore.write()` which records
-    the change.
+    ``content`` is normalized to LF so comparisons are line-ending agnostic.
     """
 
     path: Path
     content: str
     sha256: str
-    key_values: dict[str, str]
     modified_at: datetime
+    passphrase: str | None = None
+    lobby_number: int = 1
+    extra_uniqueness: int = 0
+    is_custom_template: bool = False
 
     @property
-    def passphrase(self) -> str | None:
-        """The `pass=` value if present, else None.
-
-        Returning a string (not a str) because the meta file may not have
-        one set — that's the "default" / "public" state.
-        """
-        return self.key_values.get("pass")
+    def key_values(self) -> dict[str, str]:
+        """Compatibility shim for older callers expecting pass/lines keys."""
+        values: dict[str, str] = {}
+        if self.passphrase is not None:
+            values["pass"] = self.passphrase
+            values["lines"] = str(self.lobby_number)
+        return values
 
     @property
     def lines(self) -> int | None:
-        """The `lines=` value if present, parsed as an integer."""
-        raw = self.key_values.get("lines")
-        if raw is None:
-            return None
-        try:
-            return int(raw)
-        except ValueError:
-            _LOG.warning("meta file at %s has non-integer lines=%r", self.path, raw)
-            return None
+        """The lobby number (legacy name kept for callers)."""
+        return self.lobby_number if self.passphrase is not None else None
 
     def has_private_lobby(self) -> bool:
-        """True if the file contains a `pass=` line (private lobby configured)."""
-        return "pass" in self.key_values
+        """True if a private lobby token is present."""
+        return self.passphrase is not None
+
+    def is_active(self) -> bool:
+        """True if this is our private-lobby template with a passphrase."""
+        return self.is_custom_template and self.passphrase is not None
+
+
+@dataclass(frozen=True, slots=True)
+class BackupManifest:
+    """Describes what the install looked like before the first apply."""
+
+    startup_meta_existed: bool
+    boot_flow_existed: bool
+    captured_at: str
+    source: str = "existing"
+
+    def to_json(self) -> str:
+        return (
+            json.dumps(
+                {
+                    "version": 1,
+                    "startup_meta_existed": self.startup_meta_existed,
+                    "boot_flow_existed": self.boot_flow_existed,
+                    "captured_at": self.captured_at,
+                    "source": self.source,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+
+    @classmethod
+    def from_json(cls, text: str) -> BackupManifest:
+        data = json.loads(text)
+        return cls(
+            startup_meta_existed=bool(data.get("startup_meta_existed", False)),
+            boot_flow_existed=bool(data.get("boot_flow_existed", False)),
+            captured_at=str(data.get("captured_at", "")),
+            source=str(data.get("source", "existing")),
+        )
 
 
 # --- Read ---
 
 
 def _normalize_line_endings(text: str) -> str:
-    """Convert CRLF and CR to LF. Fixes B17."""
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _compute_hash(content: str) -> str:
-    """SHA-256 of the normalized content. Used to detect "default" state."""
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def _parse_key_values(content: str) -> dict[str, str]:
-    """Extract the recognized `key=value` lines from the meta file content.
+def _parse_token(content: str) -> tuple[str | None, int, int]:
+    """Extract (passphrase, lobby_number, extra_uniqueness) from trailing comments.
 
-    Only keys in `_KNOWN_KEYS` (currently `pass` and `lines`) are returned.
-    We don't try to parse the rest of the RAGE engine content.
+    Only the contiguous block of XML comments at the very end of the file is
+    considered, so comments inside the document or unrelated trailing text
+    (e.g. a hand-edited marker) are never mistaken for a lobby token.
     """
-    return dict(_KV_RE.findall(content))  # noqa: C416  -- the dict() form here is clearer
+    collected: list[str] = []
+    for raw_line in reversed(content.split("\n")):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _META_COMMENT_RE.match(line) or _PASSPHRASE_COMMENT_RE.match(line):
+            collected.append(line)
+            continue
+        break
+    passphrase: str | None = None
+    number = 1
+    extra = 0
+    for line in reversed(collected):
+        meta_match = _META_COMMENT_RE.match(line)
+        if meta_match:
+            number = int(meta_match.group(1))
+            extra = int(meta_match.group(2))
+            continue
+        pass_match = _PASSPHRASE_COMMENT_RE.match(line)
+        if pass_match and passphrase is None:
+            passphrase = pass_match.group(1)
+    return passphrase, number, extra
+
+
+def parse_meta_text(path: Path, text: str, mtime: datetime) -> MetaFile:
+    """Build a MetaFile from raw text (used for real files and snapshots)."""
+    normalized = _normalize_line_endings(text)
+    passphrase, number, extra = _parse_token(normalized)
+    is_custom = CUSTOM_TEMPLATE_MARKER in normalized
+    return MetaFile(
+        path=path,
+        content=normalized,
+        sha256=_compute_hash(normalized),
+        modified_at=mtime,
+        passphrase=passphrase,
+        lobby_number=number,
+        extra_uniqueness=extra,
+        is_custom_template=is_custom,
+    )
 
 
 def read_meta_file(path: Path) -> MetaFile:
@@ -156,151 +307,239 @@ def read_meta_file(path: Path) -> MetaFile:
     except OSError as exc:
         raise MetaFileUnreadableError(f"Cannot read meta file {path}: {exc}") from exc
     try:
-        text = raw.decode("utf-8")
+        text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise MetaFileUnreadableError(f"Meta file {path} is not valid UTF-8: {exc}") from exc
-
-    normalized = _normalize_line_endings(text)
-    return MetaFile(
-        path=path,
-        content=normalized,
-        sha256=_compute_hash(normalized),
-        key_values=_parse_key_values(normalized),
-        modified_at=datetime.fromtimestamp(path.stat().st_mtime, tz=UTC),
-    )
+    mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+    return parse_meta_text(path, text, mtime)
 
 
 # --- The meta-file manager (stateful) ---
 
 
 class MetaFileStore:
-    """Stateful manager for the startup.meta file.
+    """Manages the private-lobby files of one RDR2 install plus its backup."""
 
-    Knows the file's "default" state (captured dynamically on first read of
-    a fresh install) and can detect whether the current state is the default
-    or has been modified by this app or another tool.
+    def __init__(
+        self,
+        install_path: Path,
+        backup_dir: Path,
+        *,
+        legacy_snapshot_path: Path | None = None,
+    ) -> None:
+        self.install_path = install_path
+        self.meta_path = install_path / META_SUBPATH
+        self.boot_flow_path = install_path / BOOT_FLOW_SUBPATH
+        self.backup_dir = backup_dir
+        self.manifest_path = backup_dir / "manifest.json"
+        self.backup_meta_path = backup_dir / "startup.meta"
+        self.backup_boot_path = backup_dir / "boot_launcher_flow.ymt"
+        self.legacy_snapshot_path = legacy_snapshot_path
 
-    Replaces the original Qt6 tool's broken static-blob comparison.
-    """
-
-    def __init__(self, meta_path: Path, default_snapshot_path: Path) -> None:
-        self.meta_path = meta_path
-        self.snapshot_path = default_snapshot_path
+    # --- State ---
 
     @property
     def exists(self) -> bool:
         return self.meta_path.exists()
 
     def current(self) -> MetaFile:
-        """Return the current state of the meta file."""
+        """Return the current state of startup.meta."""
         return read_meta_file(self.meta_path)
 
-    def has_default_snapshot(self) -> bool:
-        """True iff we have a stored "default" baseline to compare against."""
-        return self.snapshot_path.exists()
-
-    def capture_default(self) -> MetaFile:
-        """Snapshot the current meta file as the "default" state.
-
-        Call this on first use of a new install (or when the user clicks
-        "Set RDR2 Directory"). The snapshot is what we restore when they
-        click "Go Public" or "Clear backup".
-        """
-        meta = self.current()
-        atomic_write_text(self.snapshot_path, meta.content, encoding="utf-8")
-        _LOG.info("Captured default meta snapshot at %s", self.snapshot_path)
-        return meta
-
-    def is_default(self) -> bool:
-        """True iff the current meta content matches the stored default.
-
-        If we have no snapshot yet, return False (treat as "modified/unknown"
-        so the UI shows a warning instead of silently doing nothing).
-        """
-        if not self.has_default_snapshot():
-            return False
+    def current_or_none(self) -> MetaFile | None:
         try:
-            current_meta = self.current()
+            return self.current()
         except MetaFileNotFoundError:
+            return None
+        except MetaFileUnreadableError as exc:
+            _LOG.warning("startup.meta unreadable: %s", exc)
+            return None
+
+    def boot_flow_exists(self) -> bool:
+        return self.boot_flow_path.exists()
+
+    def is_custom_boot_flow_present(self) -> bool:
+        if not self.boot_flow_path.exists():
             return False
         try:
-            snapshot = read_meta_file(self.snapshot_path)
-        except MetaFileUnreadableError:
-            _LOG.warning("Default snapshot at %s is unreadable", self.snapshot_path)
+            text = self.boot_flow_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
             return False
-        return current_meta.sha256 == snapshot.sha256
+        return BOOT_FLOW_MARKER in text
 
-    def apply_lobby(self, passphrase: str, lines: int) -> MetaFile:
-        """Write a private-lobby configuration into the meta file.
+    # --- Backups ---
 
-        Args:
-            passphrase: the lobby password/code to inject
-            lines: the number of meta-file lines the value occupies
-                (preserved from the original tool's format; not used
-                in our rewrite, but kept for compatibility)
+    def has_backup(self) -> bool:
+        return self.manifest_path.exists()
 
-        Returns the new MetaFile state.
+    # Alias kept for callers/tests from the old API.
+    has_default_snapshot = has_backup
 
-        If the meta file doesn't have a snapshot yet, captures one first
-        so "Go Public" can restore the pristine state.
-        """
-        if not self.meta_path.exists():
-            raise MetaFileNotFoundError(f"Meta file not found: {self.meta_path}")
-
-        if not self.has_default_snapshot():
-            _LOG.info("No default snapshot — capturing one before first apply")
-            self.capture_default()
-
-        meta = self.current()
-
-        # Replace existing pass= / lines= lines, or append if absent.
-        # We use a fresh body that strips any existing private-lobby config
-        # and re-appends the new values. Everything else in the file is
-        # preserved verbatim.
-        body = _strip_known_keys(meta.content)
-        # Append the new private-lobby config. Order matches the original
-        # tool's output (pass= first, then lines=).
-        new_content = body.rstrip("\n") + f"\npass={passphrase}\nlines={lines}\n"
-
-        atomic_write_text(self.meta_path, new_content, encoding="utf-8")
-        _LOG.info("Applied lobby to %s (passphrase=***, lines=%d)", self.meta_path, lines)
-        return read_meta_file(self.meta_path)
-
-    def restore_default(self) -> MetaFile | None:
-        """Restore the meta file to its stored default state.
-
-        Returns the restored MetaFile, or None if there's no default snapshot.
-        """
-        if not self.has_default_snapshot():
+    def read_manifest(self) -> BackupManifest | None:
+        if not self.manifest_path.exists():
             return None
         try:
-            snapshot = read_meta_file(self.snapshot_path)
-        except MetaFileUnreadableError as exc:
-            raise MetaFileError(f"Cannot read snapshot {self.snapshot_path}: {exc}") from exc
-        atomic_write_text(self.meta_path, snapshot.content, encoding="utf-8")
-        _LOG.info("Restored default meta to %s", self.meta_path)
+            return BackupManifest.from_json(self.manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            _LOG.warning("Could not read backup manifest %s: %s", self.manifest_path, exc)
+            return None
+
+    def ensure_backup(self) -> BackupManifest:
+        """Capture the pre-lobby state of the install exactly once.
+
+        Backups are never overwritten: once a manifest exists it is returned
+        as-is.
+        """
+        existing = self.read_manifest()
+        if existing is not None and self.manifest_path.exists():
+            return existing
+
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        current = self.current_or_none()
+        current_is_custom = bool(current and current.is_custom_template)
+        legacy_backup = self.meta_path.parent / LEGACY_BACKUP_NAME
+
+        source = "absent"
+        meta_bytes: bytes | None = None
+        if legacy_backup.is_file():
+            meta_bytes = legacy_backup.read_bytes()
+            source = "legacy-original"
+        elif current is not None and not current_is_custom:
+            meta_bytes = self.meta_path.read_bytes()
+            source = "existing"
+        elif (
+            self.legacy_snapshot_path is not None
+            and self.legacy_snapshot_path.is_file()
+            and current_is_custom
+        ):
+            # v2.0 alpha stored the snapshot in %APPDATA%/startup.meta.snapshot.
+            meta_bytes = self.legacy_snapshot_path.read_bytes()
+            source = "v2-snapshot"
+
+        meta_existed = meta_bytes is not None
+        if meta_existed and meta_bytes is not None:
+            atomic_write_bytes(self.backup_meta_path, meta_bytes)
+        elif self.backup_meta_path.exists():
+            self.backup_meta_path.unlink()
+
+        boot_existed = False
+        boot_bytes: bytes | None = None
+        if self.boot_flow_path.is_file() and not (
+            current_is_custom and self.is_custom_boot_flow_present()
+        ):
+            boot_bytes = self.boot_flow_path.read_bytes()
+            boot_existed = True
+        if boot_existed and boot_bytes is not None:
+            atomic_write_bytes(self.backup_boot_path, boot_bytes)
+        elif self.backup_boot_path.exists():
+            self.backup_boot_path.unlink()
+
+        manifest = BackupManifest(
+            startup_meta_existed=meta_existed,
+            boot_flow_existed=boot_existed,
+            captured_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            source=source,
+        )
+        atomic_write_text(self.manifest_path, manifest.to_json(), encoding="utf-8", newline="\n")
+        _LOG.info(
+            "Captured pre-lobby backup at %s (meta_existed=%s, boot_existed=%s, source=%s)",
+            self.backup_dir,
+            meta_existed,
+            boot_existed,
+            source,
+        )
+        return manifest
+
+    def clear_backup(self) -> None:
+        """Delete the stored backup. Used by 'Clear backup' in the UI."""
+        for path in (
+            self.manifest_path,
+            self.backup_meta_path,
+            self.backup_boot_path,
+        ):
+            if path.exists():
+                path.unlink()
+        with contextlib.suppress(OSError):
+            self.backup_dir.rmdir()
+        _LOG.info("Cleared backup at %s", self.backup_dir)
+
+    # Backwards-compatible alias.
+    clear_snapshot = clear_backup
+
+    # --- Apply / restore ---
+
+    def apply_lobby(
+        self,
+        passphrase: str,
+        lobby_number: int = 1,
+        extra_uniqueness: int = 0,
+    ) -> MetaFile:
+        """Write the private-lobby files for the given passphrase.
+
+        Replaces both game files (backing up originals first). Returns the
+        parsed new state of startup.meta.
+        """
+        if not self.meta_path.parent.is_dir():
+            raise MetaFileNotFoundError(f"RDR2 data directory not found: {self.meta_path.parent}")
+        # Validate and render before touching anything on disk.
+        meta_bytes = render_startup_meta_bytes(passphrase, lobby_number, extra_uniqueness)
+        boot_bytes = render_boot_launcher_flow_bytes()
+
+        self.ensure_backup()
+        try:
+            atomic_write_bytes(self.boot_flow_path, boot_bytes)
+            atomic_write_bytes(self.meta_path, meta_bytes)
+        except OSError as exc:
+            raise MetaFileError(f"Could not write lobby files: {exc}") from exc
+        _LOG.info(
+            "Applied lobby to %s (passphrase=***, number=%d, uniqueness=%d)",
+            self.meta_path,
+            lobby_number,
+            extra_uniqueness,
+        )
         return read_meta_file(self.meta_path)
 
-    def clear_snapshot(self) -> None:
-        """Delete the stored default snapshot. Used by "Clear backup" UI."""
-        if self.snapshot_path.exists():
-            self.snapshot_path.unlink()
-            _LOG.info("Cleared default snapshot at %s", self.snapshot_path)
+    def restore_public(self) -> bool:
+        """Restore the install to its pre-lobby state.
 
+        Returns True when something was restored/removed, False when the
+        install already looked public and had no backup.
+        """
+        manifest = self.read_manifest()
+        current = self.current_or_none()
 
-def _strip_known_keys(content: str) -> str:
-    """Remove any existing `pass=` / `lines=` lines from the meta content.
+        if manifest is None:
+            if current is None:
+                return False
+            if current.is_custom_template or self.is_custom_boot_flow_present():
+                if self.meta_path.exists():
+                    self.meta_path.unlink()
+                if self.is_custom_boot_flow_present():
+                    self.boot_flow_path.unlink()
+                _LOG.info("Removed private-lobby files from %s", self.install_path)
+                return True
+            return False
 
-    Preserves everything else (RAGE engine XML, asset declarations, etc.).
-    """
-    lines = content.split("\n")
-    return "\n".join(line for line in lines if not _KV_RE.match(line))
+        was_private = (
+            current is not None and (current.is_custom_template or current.has_private_lobby())
+        ) or self.is_custom_boot_flow_present()
+        if not was_private:
+            return False
 
+        try:
+            if manifest.startup_meta_existed:
+                atomic_write_bytes(self.meta_path, self.backup_meta_path.read_bytes())
+            elif self.meta_path.exists():
+                self.meta_path.unlink()
 
-# --- Convenience helpers ---
+            if manifest.boot_flow_existed:
+                atomic_write_bytes(self.boot_flow_path, self.backup_boot_path.read_bytes())
+            elif self.boot_flow_path.exists():
+                self.boot_flow_path.unlink()
+        except OSError as exc:
+            raise MetaFileError(f"Could not restore original files: {exc}") from exc
+        _LOG.info("Restored public state for %s", self.install_path)
+        return True
 
-
-def iter_meta_file_lines(path: Path) -> Iterator[str]:
-    """Yield each line of the meta file, normalized to LF endings."""
-    meta = read_meta_file(path)
-    yield from meta.content.split("\n")
+    # Backwards-compatible alias.
+    restore_default = restore_public

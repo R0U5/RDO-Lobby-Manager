@@ -20,8 +20,8 @@ def main() -> int:
     # Lazy imports — keep tkinter out of the import graph until the GUI
     # is actually launched. Makes `rdo_lobby_manager` importable from tests
     # and from non-GUI contexts without paying the tk startup cost.
-    from rdo_lobby_manager.app import AppController
-    from rdo_lobby_manager.ui.main_window import MainWindow
+    from rdo_lobby_manager.app import AppController  # noqa: PLC0415
+    from rdo_lobby_manager.ui.main_window import MainWindow  # noqa: PLC0415
 
     controller = AppController()
     window = MainWindow(controller=controller)
