@@ -92,7 +92,7 @@ SetupIconFile=assets\app.ico
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-WelcomeLabel2=This will install [name/ver] on your computer.%n%nRDO Lobby Manager edits Red Dead Redemption 2's startup.meta so you can hop into a friend's private lobby without typing the password on the game's on-screen keyboard. Passphrases are Fernet-encrypted with a key derived from your Windows account.%n%nClose RDR2 before using the tool -- the game overwrites its own config when it exits.
+WelcomeLabel2=This will install [name/ver] on your computer.%n%nRDO Lobby Manager edits Red Dead Redemption 2's startup.meta and boot_launcher_flow.ymt so you can hop into a friend's private lobby without typing the password on the game's on-screen keyboard. Saved passphrases are Fernet-encrypted with a locally generated key that is protected by your Windows account (DPAPI).%n%nClose RDR2 before applying or going public.
 FinishedLabelNoIcons=Setup has finished installing [name].
 FinishedLabel=Setup has finished installing [name].%n%nRDO Lobby Manager opens in its own window. Your lobbies are stored under your Windows user profile; nothing is uploaded anywhere.
 

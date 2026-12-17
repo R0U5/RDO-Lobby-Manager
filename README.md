@@ -165,17 +165,21 @@ Download the **RDO-Lobby-Manager-Setup-<ver>.exe** installer from the Releases p
 The installer:
 
 - Creates a clean per-user installation in `%LOCALAPPDATA%\Programs\RDO Lobby Manager`
-  (the setup script sets `PrivilegesRequired=lowest` and `DefaultDirName={autopf}`, so
-  Inno resolves `{autopf}` to `{localappdata}\Programs` and never requests administrator)
-- Registers a Start Menu shortcut and Desktop icon
+  (the setup script sets `PrivilegesRequired=lowest` and
+  `DefaultDirName={localappdata}\Programs\...`, so it never requests administrator)
+- Uses a minimal wizard (Welcome → Tasks → Install → Finish; the folder page
+  only appears if you choose to relocate the install)
+- Adds a Start Menu shortcut and offers an optional Desktop shortcut
+  (unchecked by default)
+- Closes a running copy for in-place upgrades (`CloseApplications=yes`,
+  `RestartApplications=no`, `restartreplace`) and skips message boxes in
+  silent installs (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`)
 - Includes a real uninstaller in Add or Remove Programs
 - Stores all lobby data under `%APPDATA%\RDOLobbyManager` (no cloud upload)
 - Backs up the original game files before the first lobby is applied
 
-The wizard's RDR2-folder page is **informational for now**: the path you pick is not yet
-consumed by anything at install time. The app auto-detects the folder on first
-launch (or you can point it manually from **Change Game Folder**), so it is safe
-to leave the page blank.
+There is no RDR2-folder page in the installer. The app auto-detects the game on
+first launch (or you can point it manually from **Change Game Folder**).
 
 To uninstall: open **Settings → Apps & features**, find **RDO Lobby Manager**, and click **Uninstall**.
 Lobby data under `%APPDATA%\RDOLobbyManager` is left in place.

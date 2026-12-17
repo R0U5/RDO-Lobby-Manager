@@ -199,7 +199,7 @@ $form.Controls.Add($lblWelcome)
 
 $lblWelcomeBody = New-Object System.Windows.Forms.Label
 $lblWelcomeBody.Text = @"
-RDO Lobby Manager edits Red Dead Redemption 2's startup.meta so you can hop into a friend's private lobby without typing the password on the game's on-screen keyboard. Passphrases are Fernet-encrypted with a key derived from your Windows account; the original startup.meta is backed up before the first change.
+RDO Lobby Manager edits Red Dead Redemption 2's startup.meta and boot_launcher_flow.ymt so you can hop into a friend's private lobby without typing the password on the game's on-screen keyboard. Saved passphrases are Fernet-encrypted with a locally generated key protected by your Windows account (DPAPI); the original game files are backed up before the first change.
 
 Everything installs into a .venv beside this folder. Nothing is written outside the repo except a Start menu shortcut. No administrator rights are needed.
 "@
