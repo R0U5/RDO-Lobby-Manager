@@ -1,10 +1,11 @@
 ; Inno Setup script for rdo-lobby-manager.
 ;
 ; This produces RDO-Lobby-Manager-Setup-x.y.z.exe: the thing a Windows user
-; expects when they download an app. A wizard with a welcome page, a folder
-; to install into, a custom page for the RDR2 path, a progress bar, Start
-; menu and Desktop entries, a real uninstaller in Add or Remove Programs,
-; and a Finish page that offers to launch it.
+; expects when they download an app. A minimal wizard (Welcome, Tasks,
+; Install, Finish), a per-user install under %LOCALAPPDATA%\Programs, a
+; progress bar, a Start menu entry, an optional Desktop shortcut that is
+; off by default, a real uninstaller in Add or Remove Programs, and a
+; Finish page that offers to launch it.
 ;
 ; The PyInstaller build produces a single RdoLobbyManager.exe that runs with
 ; no Python on the machine; this wraps that file. Build order is therefore:
@@ -38,7 +39,9 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={autopf}\{#MyAppShortName}
+; Per-user install: no elevation, no UAC prompt. {localappdata} is the
+; user's own profile, so a hobby lobby manager never asks for admin.
+DefaultDirName={localappdata}\Programs\{#MyAppShortName}
 DefaultGroupName={#MyAppName}
 ; Paths are relative to this script's directory (packaging\), so the
 ; PyInstaller output at the repo root is ..\dist.
@@ -54,18 +57,25 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 ; manager is unnecessary, and a UAC prompt on a hobby tool reads as a
 ; warning sign -- so it installs per-user and never elevates.
 PrivilegesRequired=lowest
-; Both are false so the wizard reads as one straight line: welcome, license, RDR2
-; path, options, tasks, install, finish. A page that only says "click Next" is a
-; page the user has to read to discover it says nothing.
+; Minimal wizard: Welcome, Tasks, Install, Finish. The Ready page only
+; repeats the choices, and the directory page is offered only when the
+; user is relocating the install (auto). The program-group page is off.
 DisableProgramGroupPage=yes
-DisableReadyPage=no
+DisableReadyPage=yes
+DisableDirPage=auto
+; Upgrade in place: close a running copy so the exe can be replaced, but
+; do not relaunch it behind the user's back. The app exposes no mutex, so
+; CloseApplications uses the Restart Manager to find the running process;
+; the exe [Files] entry also carries restartreplace as a safety net.
+CloseApplications=yes
+RestartApplications=no
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 SetupLogging=yes
 
-; License page. The file lives at the repo root; this script lives in
-; packaging\, so the path is relative to the script.
-LicenseFile=..\LICENSE
+; No LicenseFile: the license page is removed from the wizard. The license
+; text is still shipped with the app (see [Files]) so it travels with the
+; install.
 
 ; Signing-ready. Configure a real certificate at build time and never commit
 ; one. With a certificate in the Windows certificate store:
@@ -87,10 +97,16 @@ FinishedLabelNoIcons=Setup has finished installing [name].
 FinishedLabel=Setup has finished installing [name].%n%nRDO Lobby Manager opens in its own window. Your lobbies are stored under your Windows user profile; nothing is uploaded anywhere.
 
 [Tasks]
+; Desktop shortcut is offered but unchecked by default: no "checked" or
+; "checkedonce" flag. The Start menu entry is always created.
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Shortcuts:"
 
 [Files]
-Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; restartreplace is the safety net for upgrade-in-place: if the running exe
+; cannot be closed, Windows replaces it on the next restart instead of
+; failing the install. The app exposes no mutex, so CloseApplications=yes
+; (Restart Manager) is the primary mechanism.
+Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\README.md"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "{#MyAppName}.license.txt"; Flags: ignoreversion
 
@@ -111,65 +127,20 @@ Type: filesandordirs; Name: "{app}\_internal"
 Type: dirifempty; Name: "{app}"
 
 [Code]
-{ -- A page for the RDR2 install ------------------------------------------
+{ -- Detect-install probe ------------------------------------------------
 
   The Python module src/rdo_lobby_manager/domain/install_detect.py
   already walks Steam libraryfolders.vdf, the Rockstar launcher, and Epic
   manifests to find the install. The wizard calls the frozen exe with
-  --detect-install --out <file> and reads that file, so the Pascal side
-  never has to know about those locations. }
+  --detect-install --out <file> and lets it write detect-install.out, so
+  the Pascal side never has to know about any of those locations.
+
+  This is a non-interactive ssInstall-time action only. There is no custom
+  wizard page: RDR2 path selection lives in the app UI, which already
+  supports pointing at the folder later. }
 
 var
-  GameDirPage: TInputDirWizardPage;
   OutputProgressPage: TOutputProgressWizardPage;
-  Rdo2Path: String;
-
-function GetBestGuess(Path: String): String;
-{ Run the frozen exe with --detect-install --out and return line 1 (best
-  guess). Stderr/extra lines are ignored. Returns '' if nothing found. }
-var
-  ResultCode: Integer;
-  Lines: TArrayOfString;
-  S: String;
-  OutFile: String;
-begin
-  Result := '';
-  if not FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then Exit;
-  OutFile := ExpandConstant('{tmp}\detect-install.out');
-  if not Exec(ExpandConstant('{app}\{#MyAppExeName}'),
-              '--detect-install --out "' + OutFile + '"', '', SW_HIDE,
-              ewWaitUntilTerminated, ResultCode) then Exit;
-  if ResultCode <> 0 then Exit;
-  if LoadStringsFromFile(OutFile, Lines) then
-  begin
-    if GetArrayLength(Lines) > 0 then
-    begin
-      S := Trim(Lines[0]);
-      if S <> '' then Result := S;
-    end;
-  end;
-end;
-
-procedure InitializeWizard();
-begin
-  GameDirPage := CreateInputDirPage(
-    wpSelectTasks,
-    'Your RDR2 installation',
-    'Where is Red Dead Redemption 2 installed?',
-    'RDO Lobby Manager needs to know where your RDR2 install lives so it' + #13#10 +
-    'can back up the original startup.meta and apply private-lobby patches.' + #13#10 + #13#10 +
-    'This only reads and writes inside that folder. Nothing else is touched.' + #13#10 + #13#10 +
-    'Leave this blank to skip -- you can point the tool at the folder from' + #13#10 +
-    'inside the app later.',
-    False, '');
-  GameDirPage.Add('RDR2 folder (the one containing RDR2.exe):');
-
-  { Staged progress page. Created here and shown during ssInstall so the
-    user sees named stages instead of a frozen wizard. }
-  OutputProgressPage := CreateOutputProgressPage(
-    'Installing RDO Lobby Manager',
-    'Please wait while Setup installs the application.');
-end;
 
 { Auto-update metadata }
 procedure WriteVersionInfoFile;
@@ -195,96 +166,73 @@ begin
   end;
 end;
 
+procedure InitializeWizard();
+begin
+  { Staged progress page. Created here and shown once during ssInstall so the
+    user sees named stages instead of a frozen wizard. }
+  OutputProgressPage := CreateOutputProgressPage(
+    'Installing RDO Lobby Manager',
+    'Please wait while Setup installs the application.');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   OutFile: String;
-  Lines: TArrayOfString;
-  S: String;
   ResultCode: Integer;
 begin
   if CurStep = ssInstall then
   begin
-    OutputProgressPage.Show;
-    OutputProgressPage.SetText('Preparing...', '');
-    OutputProgressPage.SetProgress(0, 100);
-
-    { Files have been copied by now. Run the detect-install probe unless
-      the user already typed a path. }
-    if GameDirPage.Values[0] = '' then
+    { The only legal place to drive the custom progress page: show it once,
+      set the initial stage, and set the starting progress. SetText rebuilds
+      the page's internal TList, so it must never be called from the
+      per-tick CurInstallProgressChanged hook or after the install list is
+      finalized. }
+    if OutputProgressPage <> nil then
     begin
-      OutFile := ExpandConstant('{tmp}\detect-install.out');
-      if Exec(ExpandConstant('{app}\{#MyAppExeName}'),
-              '--detect-install --out "' + OutFile + '"', '', SW_HIDE,
-              ewWaitUntilTerminated, ResultCode) then
-      begin
-        if (ResultCode = 0) and LoadStringsFromFile(OutFile, Lines) then
-        begin
-          if GetArrayLength(Lines) > 0 then
-          begin
-            S := Trim(Lines[0]);
-            if S <> '' then GameDirPage.Values[0] := S;
-          end;
-        end;
-      end;
+      OutputProgressPage.Show;
+      OutputProgressPage.SetText('Preparing...', '');
+      OutputProgressPage.SetProgress(0, 100);
     end;
 
-    { Staged progress updates -- all within ssInstall, before TList finalizes }
-    OutputProgressPage.SetText('Installing application files...', '');
-    OutputProgressPage.SetProgress(30, 100);
+    { Non-interactive detect-install probe. It writes detect-install.out and
+      never shows UI, so it is safe under /VERYSILENT. }
+    OutFile := ExpandConstant('{tmp}\detect-install.out');
+    if FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
+    begin
+      Exec(ExpandConstant('{app}\{#MyAppExeName}'),
+           '--detect-install --out "' + OutFile + '"', '', SW_HIDE,
+           ewWaitUntilTerminated, ResultCode);
+    end;
 
-    OutputProgressPage.SetText('Creating shortcuts...', '');
-    OutputProgressPage.SetProgress(60, 100);
+    { Staged progress updates -- all within ssInstall, before TList finalizes. }
+    if OutputProgressPage <> nil then
+    begin
+      OutputProgressPage.SetText('Installing application files...', '');
+      OutputProgressPage.SetProgress(30, 100);
 
-    OutputProgressPage.SetText('Registering uninstaller...', '');
-    OutputProgressPage.SetProgress(80, 100);
+      OutputProgressPage.SetText('Creating shortcuts...', '');
+      OutputProgressPage.SetProgress(60, 100);
 
-    OutputProgressPage.SetText('Finishing up...', '');
-    OutputProgressPage.SetProgress(100, 100);
+      OutputProgressPage.SetText('Registering uninstaller...', '');
+      OutputProgressPage.SetProgress(80, 100);
+
+      OutputProgressPage.SetText('Finishing up...', '');
+      OutputProgressPage.SetProgress(100, 100);
+    end;
   end
   else if CurStep = ssPostInstall then
   begin
+    { Do not touch the progress page here: the install list has been
+      finalized and SetText/SetProgress would index past its range. }
     { Files are extracted by now, so the app directory exists. Write the auto-update
       metadata here -- PrepareToInstall runs before extraction and the
       write would silently fail there. }
     WriteVersionInfoFile;
-    { Do NOT touch OutputProgressPage here -- its internal TList is finalized }
   end
   else if CurStep = ssDone then
   begin
-    OutputProgressPage.Hide;
-  end;
-end;
-
-{ REMOVED: CurInstallProgressChanged - it drove SetText/SetProgress on every
-  tick and again in ssPostInstall after the page's internal TList finalized,
-  causing "List index out of bounds (16) / TList range is 0..15". The staged
-  CurStepChanged lifecycle is now the only legal path for
-  TOutputProgressWizardPage. }
-
-procedure CurPageChanged(CurPageID: Integer);
-begin
-  { The RDR2 guess is filled in CurStepChanged, after Files have been
-    copied and the frozen exe exists on disk. Nothing to do here. }
-end;
-
-function NextButtonClick(CurPageID: Integer): Boolean;
-var
-  Chosen: String;
-begin
-  Result := True;
-  if CurPageID <> GameDirPage.ID then Exit;
-
-  Chosen := Trim(GameDirPage.Values[0]);
-  Rdo2Path := Chosen;
-  if Chosen = '' then Exit; { skip is allowed }
-
-  { Fail here, where it can be corrected, rather than after the copy. }
-  if not DirExists(Chosen) then
-  begin
-    MsgBox('That folder does not exist.' + #13#10 + #13#10 +
-           'Pick the RDR2 folder -- the one containing RDR2.exe -- or ' +
-           'clear the box to skip this step.', mbError, MB_OK);
-    Result := False;
+    if OutputProgressPage <> nil then
+      OutputProgressPage.Hide;
   end;
 end;
 

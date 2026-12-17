@@ -46,7 +46,6 @@ def test_iss_structure():
     assert "AppId=" in content, "Missing AppId"
     assert "UninstallDisplayName=" in content, "Missing UninstallDisplayName"
     assert "UninstallDisplayIcon=" in content, "Missing UninstallDisplayIcon"
-    assert "LicenseFile=" in content, "Missing LicenseFile"
     assert "OutputBaseFilename=" in content, "Missing OutputBaseFilename"
 
     assert "postinstall" in content, "Missing postinstall flag"
@@ -71,29 +70,70 @@ def test_iss_structure():
     )
 
 
-def test_iss_license_and_progress():
-    """The .iss uses a real license file and a staged progress page."""
+def test_iss_license_page_removed_and_progress():
+    """The license page is removed; the license text still ships; progress page stays.
+
+    Design decision (Deliverable A.2): the LicenseFile directive is removed
+    entirely, which removes the license wizard page. The LICENSE text is still
+    copied into {app} by [Files] so it travels with the install.
+    """
     content = _read(PACKAGING_DIR / "rdo-lobby-manager.iss")
 
     # Invented (invalid) Inno directives must be gone.
     for bad in ("LicenseTextFile", "LicenseSilent", "LicenseWarning"):
         assert bad not in content, f"Invalid Inno directive still present: {bad}"
 
-    assert "LicenseFile=..\\LICENSE" in content, "LicenseFile must point at the repo LICENSE"
+    assert "LicenseFile=" not in content, "LicenseFile must be removed (license page removed)"
+    assert 'Source: "..\\LICENSE"' in content, "LICENSE must still ship with the app"
 
-    # Staged progress page is created and used.
+    # Staged progress page is created and used. The per-tick stage text was
+    # removed with the lifecycle fix (see test_iss_progress_page_lifecycle_is_legal);
+    # the page is now driven once from CurStepChanged(ssInstall).
     assert "CreateOutputProgressPage" in content, "Progress page is never created"
     assert "OutputProgressPage.SetText" in content, "Progress page text is never set"
     assert "OutputProgressPage.Show" in content, "Progress page is never shown"
     assert "OutputProgressPage.Hide" in content, "Progress page is never hidden"
-    for stage in (
-        "Preparing",
-        "Installing application files",
-        "Creating shortcuts",
-        "Registering uninstaller",
-        "Finishing up",
-    ):
-        assert stage in content, f"Missing progress stage: {stage}"
+    assert "Preparing" in content, "Missing progress stage: Preparing"
+
+
+def test_iss_progress_page_lifecycle_is_legal():
+    """The progress page must not be written to after the install list finalizes.
+
+    Regression guard for the Inno Setup "List index out of bounds (16)" crash:
+    TOutputProgressWizardPage.SetText rebuilds the page's internal TList, so it
+    must not be called from the per-tick CurInstallProgressChanged hook, and the
+    ssPostInstall branch must not touch the page at all.
+    """
+    content = _read(PACKAGING_DIR / "rdo-lobby-manager.iss")
+
+    # Strip Pascal brace comments so prose mentioning the method names does not
+    # trip the guard; only real code should be inspected.
+    code = re.sub(r"\{[^}]*\}", "", content)
+
+    # CurInstallProgressChanged must not call SetText (or be absent entirely).
+    handler = re.search(
+        r"procedure\s+CurInstallProgressChanged\b.*?\nend;",
+        code,
+        re.DOTALL,
+    )
+    if handler is not None:
+        assert "SetText" not in handler.group(0), (
+            "CurInstallProgressChanged must not call SetText (TList range crash)"
+        )
+
+    # The ssPostInstall branch must not touch the progress page.
+    post = re.search(
+        r"CurStep\s*=\s*ssPostInstall\b.*?(?=else\s+if\s+CurStep|end;)",
+        code,
+        re.DOTALL,
+    )
+    assert post is not None, "Missing ssPostInstall branch"
+    assert "SetText" not in post.group(0), "ssPostInstall must not call SetText"
+    assert "SetProgress" not in post.group(0), "ssPostInstall must not call SetProgress"
+
+    # A legal Show + at least one SetProgress must remain.
+    assert "OutputProgressPage.Show" in code, "Progress page is never shown"
+    assert "OutputProgressPage.SetProgress" in code, "Progress page never advances"
 
 
 def test_iss_dist_paths_resolve_from_script_dir():
@@ -103,6 +143,80 @@ def test_iss_dist_paths_resolve_from_script_dir():
     assert 'Source: "..\\dist\\{#MyAppExeName}"' in content, (
         "The exe source must resolve to the repo-root dist"
     )
+
+
+def _logical_lines(section: str) -> list[str]:
+    """Join Inno backslash-continued lines into single logical entries."""
+    logical: list[str] = []
+    current = ""
+    for raw in section.splitlines():
+        line = raw.rstrip()
+        if line.endswith("\\"):
+            current += line[:-1]
+            continue
+        current += line
+        if current.strip():
+            logical.append(current)
+        current = ""
+    if current.strip():
+        logical.append(current)
+    return logical
+
+
+def test_iss_spec_compliant_install():
+    """Deliverable A: per-user path, minimal wizard, close-apps, no custom page."""
+    content = _read(PACKAGING_DIR / "rdo-lobby-manager.iss")
+
+    # A.1 per-user install path, no {autopf}.
+    assert "DefaultDirName={localappdata}\\Programs\\{#MyAppShortName}" in content, (
+        "DefaultDirName must install per-user under {localappdata}\\Programs"
+    )
+    assert "{autopf}" not in content, "{autopf} must not appear anywhere"
+
+    # A.2 minimal wizard flow.
+    assert "DisableReadyPage=yes" in content, "Ready page must be disabled"
+    assert "DisableDirPage=auto" in content, "Dir page must be auto (only when relocating)"
+    assert "DisableProgramGroupPage=yes" in content, "Program group page must stay disabled"
+
+    # A.2 the custom RDR2 page is gone from the wizard.
+    assert "CreateInputDirPage" not in content, "Custom RDR2 dir page must be removed"
+    assert "GameDirPage" not in content, "GameDirPage must be removed"
+
+    # A.2 the detect-install probe survives as a non-interactive ssInstall action.
+    assert "--detect-install" in content, "detect-install probe must be preserved"
+    assert "detect-install.out" in content, "detect-install must still write its output file"
+
+    # A.4 no MsgBox anywhere, so nothing can block a silent install.
+    assert "MsgBox" not in content, "No MsgBox may remain (silent install must not block)"
+
+    # A.5 upgrade-in-place + close running app.
+    assert "CloseApplications=yes" in content, "CloseApplications=yes must be present"
+    assert "RestartApplications=no" in content, "RestartApplications=no must be present"
+
+
+def test_iss_desktop_shortcut_unchecked_by_default():
+    """Deliverable A.3: the desktop shortcut task is not checked by default."""
+    content = _read(PACKAGING_DIR / "rdo-lobby-manager.iss")
+
+    task_lines = [
+        line for line in content.splitlines() if line.strip().startswith('Name: "desktopicon"')
+    ]
+    assert task_lines, "desktopicon task is missing"
+    for line in task_lines:
+        assert "checked" not in line.lower(), (
+            f"desktopicon must not be checked by default (no checked/checkedonce): {line}"
+        )
+
+
+def test_iss_run_entries_skipifsilent():
+    """Deliverable A.4: every [Run] entry carries skipifsilent."""
+    content = _read(PACKAGING_DIR / "rdo-lobby-manager.iss")
+
+    run_section = content.split("[Run]", 1)[1].split("[", 1)[0]
+    entries = [line for line in _logical_lines(run_section) if line.strip().startswith("Filename:")]
+    assert entries, "No [Run] entries found"
+    for entry in entries:
+        assert "skipifsilent" in entry, f"[Run] entry missing skipifsilent: {entry}"
 
 
 def test_spec_structure():
@@ -190,6 +304,19 @@ def test_workflow_fixes():
     assert "$proc.ExitCode" in content, "Smoke test does not check $proc.ExitCode"
 
 
+def test_workflow_silent_install_smoke():
+    """Deliverable C: CI runs the real silent install and checks the result."""
+    content = _read(WORKFLOW_PATH)
+
+    assert "/VERYSILENT" in content, "Missing /VERYSILENT in the silent install step"
+    assert "/SUPPRESSMSGBOXES" in content, "Missing /SUPPRESSMSGBOXES"
+    assert "/NORESTART" in content, "Missing /NORESTART"
+    assert "install.log" in content, "Silent install must write a log"
+    assert "LOCALAPPDATA" in content, "Must assert the per-user install location"
+    assert "RdoLobbyManager.exe" in content, "Must assert the installed exe exists"
+    assert "***" in content, "Must check the install log for error lines"
+
+
 def test_build_script_exists():
     """build-installer.ps1 exists, is ASCII-only, and has the required functions."""
     build_script_path = PACKAGING_DIR / "build-installer.ps1"
@@ -242,6 +369,23 @@ def test_build_script_is_self_sufficient():
     # Version is constrained before it reaches paths / the Inno define (H1).
     assert "-notmatch" in content, "Build script must validate the version"
     assert "[0-9A-Za-z" in content, "Missing the version validation character class"
+
+
+def test_build_script_detects_iscc():
+    """Deliverable B: the build script finds ISCC or says exactly what to install."""
+    content = _read(PACKAGING_DIR / "build-installer.ps1")
+
+    assert "ISCC.exe" in content, "Build script must look for ISCC.exe"
+    assert "Inno Setup 6" in content, "Build script must look in the Inno Setup 6 folders"
+    assert "LOCALAPPDATA" in content, "Build script must check %LOCALAPPDATA%\\Programs"
+    assert "ProgramFiles(x86)" in content, "Build script must check Program Files (x86)"
+    assert "https://jrsoftware.org/isdl.php" in content, (
+        "Missing the official Inno Setup download URL in the not-found message"
+    )
+
+    # No download primitive: the script must not fetch or run an installer.
+    for bad in ("Invoke-WebRequest", "Start-BitsTransfer", "DownloadFile", "curl ", "wget "):
+        assert bad not in content, f"Download primitive in build script: {bad}"
 
 
 def test_sign_request_fails_fast():

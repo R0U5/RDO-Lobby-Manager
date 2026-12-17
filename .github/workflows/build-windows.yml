@@ -132,6 +132,44 @@ jobs:
           }
           Write-Host "Found installer: $($installer.Name)"
 
+      - name: Silent-install smoke-test
+        shell: pwsh
+        run: |
+          # This is the step that would have caught the TList crash: it runs
+          # the real wizard install path silently and checks the result.
+          $installer = Get-ChildItem -Path dist -Filter "RDO-Lobby-Manager-Setup-*.exe" -File |
+            Select-Object -First 1
+          if (-not $installer) {
+            throw "No installer found in dist/"
+          }
+
+          $log = Join-Path $env:TEMP 'install.log'
+          if (Test-Path $log) { Remove-Item $log -Force }
+
+          $proc = Start-Process -Wait -PassThru -FilePath $installer.FullName `
+            -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log"
+
+          if ($proc.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log -Raw | Write-Host }
+            throw "Silent install failed with exit code $($proc.ExitCode)"
+          }
+
+          if (Test-Path $log) {
+            $errors = Select-String -Path $log -Pattern '\*\*\*' -SimpleMatch
+            if ($errors) {
+              Get-Content $log -Raw | Write-Host
+              throw "Install log contains error lines (***)"
+            }
+          } else {
+            Write-Host "Warning: silent install did not write $log"
+          }
+
+          $installedExe = Join-Path $env:LOCALAPPDATA 'Programs\RDO Lobby Manager\RdoLobbyManager.exe'
+          if (-not (Test-Path $installedExe)) {
+            throw "Installed exe not found at $installedExe"
+          }
+          Write-Host "Silent install smoke-test passed: $installedExe"
+
       - name: Upload artefact
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
