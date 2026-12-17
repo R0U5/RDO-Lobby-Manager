@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import tkinter as tk
+from collections.abc import Callable
 from pathlib import Path
 from tkinter import StringVar, filedialog, messagebox
 
@@ -209,6 +210,14 @@ class MainWindow(ctk.CTk):
         self._chip_number = self._make_chip(self._chips, 1)
         self._chip_unique = self._make_chip(self._chips, 2)
         self._chip_backup = self._make_chip(self._chips, 3)
+        self._hero_passphrase = ""
+        self._passphrase_visible = False
+        self._pass_reveal_button = self._make_chip_button(
+            self._chips, 4, "Show", self._on_toggle_passphrase
+        )
+        self._pass_copy_button = self._make_chip_button(
+            self._chips, 5, "Copy", self._on_copy_passphrase
+        )
 
         actions = ctk.CTkFrame(hero, fg_color="transparent")
         actions.grid(row=0, column=1, padx=(12, 22), pady=(18, 18), sticky="e")
@@ -264,6 +273,51 @@ class MainWindow(ctk.CTk):
         )
         label.grid(row=0, column=col, padx=(0, 8), sticky="w")
         return label
+
+    @staticmethod
+    def _make_chip_button(
+        parent: ctk.CTkFrame, col: int, text: str, command: Callable[[], None]
+    ) -> ctk.CTkButton:
+        button = ctk.CTkButton(
+            parent,
+            text=text,
+            width=48,
+            height=24,
+            corner_radius=8,
+            font=font(10, "bold"),
+            fg_color=COLORS["surface_alt"],
+            hover_color=COLORS["surface_hover"],
+            text_color=COLORS["text"],
+            command=command,
+        )
+        button.grid(row=0, column=col, padx=(0, 6), sticky="w")
+        return button
+
+    def _render_passphrase_chip(self) -> None:
+        if self._passphrase_visible:
+            self._chip_pass.configure(text=f"Passphrase: {self._hero_passphrase}")
+            self._pass_reveal_button.configure(text="Hide")
+        else:
+            self._chip_pass.configure(text="Passphrase: ••••••••")
+            self._pass_reveal_button.configure(text="Show")
+
+    def _on_toggle_passphrase(self) -> None:
+        if not self._hero_passphrase:
+            return
+        self._passphrase_visible = not self._passphrase_visible
+        self._render_passphrase_chip()
+
+    def _on_copy_passphrase(self) -> None:
+        if not self._hero_passphrase:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(self._hero_passphrase)
+            self.update_idletasks()
+        except Exception:  # noqa: BLE001 -- clipboard can be unavailable
+            self.status_bar.show_error("Could not copy the passphrase to the clipboard.")
+            return
+        self.status_bar.show_success("Passphrase copied to the clipboard.")
 
     def _build_settings(self, parent: ctk.CTkFrame) -> None:
         card = ctk.CTkFrame(
@@ -737,9 +791,21 @@ class MainWindow(ctk.CTk):
         path_valid = bool(status.get("rdr2_path_valid"))
         has_selection = bool(self.list_panel.selected_name())
 
-        chips = [self._chip_pass, self._chip_number, self._chip_unique, self._chip_backup]
+        chips = [
+            self._chip_pass,
+            self._chip_number,
+            self._chip_unique,
+            self._chip_backup,
+            self._pass_reveal_button,
+            self._pass_copy_button,
+        ]
         for chip in chips:
             chip.grid_remove()
+        if state != "private" or not configured or not path_valid:
+            # Forget the revealed passphrase whenever the card isn't showing a
+            # private lobby, so the next one always starts masked.
+            self._hero_passphrase = ""
+            self._passphrase_visible = False
 
         backup_chip = "Backup saved" if status.get("has_snapshot") else "No backup yet"
         if not configured or not path_valid:
@@ -761,7 +827,10 @@ class MainWindow(ctk.CTk):
                 text="RDR2 will launch into this private lobby. Friends join automatically "
                 "when they use the same passphrase and lobby number."
             )
-            self._chip_pass.configure(text=f"Passphrase: {passphrase}")
+            if passphrase != self._hero_passphrase:
+                self._hero_passphrase = passphrase
+                self._passphrase_visible = False
+            self._render_passphrase_chip()
             self._chip_number.configure(text=f"Lobby #{number}")
             self._chip_unique.configure(text=f"Uniqueness {unique}")
             self._chip_backup.configure(text=backup_chip)

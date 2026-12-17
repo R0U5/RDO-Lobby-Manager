@@ -79,6 +79,35 @@ saved copy.
 > Always click **Go Public** before verifying game files or updating the game
 > if you want the normal files back.
 
+### Security hardening
+
+Beyond the local threat model (same-user malware can always read your
+passphrases or edit game files directly), the app adds these safeguards:
+
+- **Owner-only app data.** `%APPDATA%\RDOLobbyManager` and its subfolders get
+  an explicit ACL granting full control only to the current user, SYSTEM and
+  Administrators; POSIX directories use mode `0700`. The encryption key is
+  DPAPI-wrapped on Windows and `0600` on POSIX. A raw 32-byte key from an
+  older build keeps working. DPAPI-wrapped keys cannot be read after copying
+  the data folder to another user account or machine.
+- **Race-safe key creation.** The first-run key is linked into place
+  exclusively, so two instances starting together cannot overwrite each
+  other's key.
+- **Contained writes.** Applying or going public refuses to follow a symlink
+  or junction inside the RDR2 install (for example a linked `x64` folder) and
+  never modifies files outside the chosen install root. Auto-detection and
+  manual path validation reject UNC paths and mapped network drives.
+- **Trash restore checks.** Undo/restore only accepts regular `.lobby` files
+  that sit directly inside this app's `.trash` folder.
+- **Backup integrity.** `manifest.json` stores the SHA-256 of each backed-up
+  file. If a backup is missing or modified, **Go Public** refuses to restore
+  it rather than writing corrupt data. If an apply fails halfway (for example
+  the meta write fails after the boot-flow write), the previous state is
+  restored automatically.
+- **Hardened CI.** The build workflow runs with read-only repository
+  permissions; only a separate release job on version tags can write to the
+  repository. Every third-party action is pinned to a full commit SHA.
+
 ## Features
 
 - **Real private-lobby mechanism.** Writes the correct `startup.meta` +
@@ -95,7 +124,12 @@ saved copy.
   editor with show/hide passphrase, lobby number selector, notes, game-running
   indicator, status bar with Undo for deletes, and a Trash restore dialog.
 - **Per-lobby encrypted storage.** Passphrases are Fernet-encrypted at rest
-  with a key kept in the per-user data directory. No plaintext on disk.
+  with a key kept in the per-user data directory. On Windows the key file is
+  wrapped with DPAPI (current-user scope) and the data folder gets an
+  owner-only ACL; on POSIX the key is `0600` and app folders are `0700`.
+- **Masked passphrase display.** The active lobby's passphrase is hidden in
+  the session card until you click **Show**; **Copy** puts it on the clipboard
+  for sending to friends.
 - **Atomic writes.** Config, lobby files and game files are written to a temp
   file and renamed into place. A failed write never corrupts the previous file.
 - **Crash-resilient delete.** Deleted lobbies go to a trash folder and can be

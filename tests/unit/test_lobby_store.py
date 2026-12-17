@@ -359,3 +359,45 @@ class TestPathSafety:
             Lobby(name="../escape", passphrase="p")
         with pytest.raises(InvalidLobbyNameError):
             Lobby(name="with/slash", passphrase="p")
+
+    def test_undelete_refuses_path_outside_trash(self, store: LobbyStore, tmp_path: Path):
+        outside = tmp_path / "outside.lobby"
+        outside.write_text("{}", encoding="utf-8")
+        with pytest.raises(LobbyNotFoundError, match="Refusing to restore"):
+            store.undelete(outside)
+        assert outside.exists()
+
+    def test_undelete_refuses_non_lobby_file_inside_trash(self, store: LobbyStore):
+        store.add(Lobby(name="X", passphrase="p"))
+        deleted = store.delete("X")
+        assert deleted is not None
+        stray = deleted.parent / "note.txt"
+        stray.write_text("hi", encoding="utf-8")
+        with pytest.raises(LobbyNotFoundError, match="Refusing to restore"):
+            store.undelete(stray)
+        assert stray.exists()
+
+    def test_undelete_refuses_subdirectory_path(self, store: LobbyStore):
+        store.add(Lobby(name="X", passphrase="p"))
+        deleted = store.delete("X")
+        assert deleted is not None
+        nested = deleted.parent / "nested"
+        nested.mkdir()
+        inner = nested / deleted.name
+        inner.write_bytes(deleted.read_bytes())
+        with pytest.raises(LobbyNotFoundError, match="Refusing to restore"):
+            store.undelete(inner)
+        assert inner.exists()
+
+    def test_list_trash_skips_symlinks(self, store: LobbyStore, tmp_path: Path):
+        store.add(Lobby(name="X", passphrase="p"))
+        deleted = store.delete("X")
+        assert deleted is not None
+        target = tmp_path / "target.lobby"
+        target.write_text("{}", encoding="utf-8")
+        link = deleted.parent / "Y.20260101T000000000000.lobby"
+        try:
+            link.symlink_to(target)
+        except OSError:
+            pytest.skip("cannot create symlinks on this system")
+        assert link not in store.list_trash()

@@ -7,6 +7,7 @@ checking for the game's executables and ``x64`` data folder.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import platform
@@ -24,6 +25,9 @@ _LOG = get_logger(__name__)
 
 _RDR2_EXE_WINDOWS = "RDR2.exe"
 _RDR2_EXE_LINUX = "RDR2"
+
+# GetDriveTypeW return value for a mapped network drive.
+_DRIVE_REMOTE = 4
 
 # Steam's default library locations per platform (fallbacks when the registry
 # has nothing or on non-Windows platforms).
@@ -117,14 +121,38 @@ def normalize_install_path(path: Path) -> Path:
     return resolved
 
 
+def is_network_path(path: Path) -> bool:
+    """Return True for UNC paths and, on Windows, mapped network drives.
+
+    Network installs are rejected so the app never reads or writes game files
+    (or backups) across SMB shares.
+    """
+    text = str(path)
+    if text.startswith(("\\\\", "//")):
+        return True
+    if sys.platform == "win32":
+        drive = path.drive
+        if drive:
+            try:
+                root = drive + "\\"
+                drive_type = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))
+                if drive_type == _DRIVE_REMOTE:
+                    return True
+            except (AttributeError, OSError, ValueError):
+                pass
+    return False
+
+
 def is_valid_rdr2_install(path: Path) -> bool:
     """Return True if ``path`` looks like an RDR2 install directory.
 
     Requires the ``x64`` folder plus either the game executable or Rockstar's
     pre-launcher, so random folders named "Red Dead Redemption 2" or partial
-    Steam library leftovers are rejected.
+    Steam library leftovers are rejected. Network paths are rejected.
     """
     path = normalize_install_path(path)
+    if is_network_path(path):
+        return False
     if not path.is_dir():
         return False
     hits = sum(1 for marker in _RDR2_MARKERS if (path / marker).exists())
@@ -431,6 +459,13 @@ def best_guess_install() -> Path | None:
 
 def validate_user_path(path: Path) -> InstallCandidate:
     """Validate a user-provided path (from the file dialog)."""
+    if is_network_path(path):
+        return InstallCandidate(
+            path=path,
+            source="User-selected",
+            is_valid=False,
+            notes="Network paths are not supported; pick a local drive",
+        )
     if not path.exists():
         return InstallCandidate(
             path=path,
@@ -439,6 +474,13 @@ def validate_user_path(path: Path) -> InstallCandidate:
             notes="Path does not exist",
         )
     normalized = normalize_install_path(path)
+    if is_network_path(normalized):
+        return InstallCandidate(
+            path=normalized,
+            source="User-selected",
+            is_valid=False,
+            notes="Network paths are not supported; pick a local drive",
+        )
     if not normalized.is_dir():
         return InstallCandidate(
             path=normalized,

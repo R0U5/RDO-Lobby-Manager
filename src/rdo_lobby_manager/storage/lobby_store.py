@@ -258,6 +258,20 @@ class LobbyStore:
         """
         if not path.exists():
             raise LobbyNotFoundError(f"Trash file {path} no longer exists")
+        # Defence in depth: only restore regular .lobby files that live
+        # directly inside this store's .trash directory, never arbitrary paths.
+        trash = self.root / ".trash"
+        try:
+            is_safe = (
+                not path.is_symlink()
+                and path.is_file()
+                and path.suffix == ".lobby"
+                and path.resolve(strict=True).parent == trash.resolve(strict=True)
+            )
+        except OSError:
+            is_safe = False
+        if not is_safe:
+            raise LobbyNotFoundError(f"Refusing to restore {path}: not a trash file in this store")
         match = _TRASH_NAME_RE.match(path.name)
         # Legacy trash filenames lack the microsecond stamp; fall back to the
         # first dot-separated segment for those.
@@ -282,7 +296,11 @@ class LobbyStore:
         trash = self.root / ".trash"
         if not trash.is_dir():
             return []
-        files = [p for p in trash.iterdir() if p.is_file() and p.suffix == ".lobby"]
+        files = [
+            p
+            for p in trash.iterdir()
+            if p.is_file() and not p.is_symlink() and p.suffix == ".lobby"
+        ]
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return files
 

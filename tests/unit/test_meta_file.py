@@ -403,3 +403,167 @@ class TestMetaFileStoreMisc:
         assert issubclass(MetaFileUnreadableError, MetaFileError)
         assert issubclass(UnsafePassphraseError, MetaFileError)
         assert issubclass(UnsafePassphraseError, ValueError)
+
+
+# --- Backup integrity / containment / rollback ---
+
+
+def _make_dir_link(link: Path, target: Path) -> bool:
+    """Create a symlink (POSIX) or junction (Windows). Returns success."""
+    import os
+    import subprocess
+
+    try:
+        if os.name == "nt":
+            result = subprocess.run(  # noqa: S603 -- fixed command, test-only paths
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],  # noqa: S607
+                capture_output=True,
+                check=False,
+            )
+            return result.returncode == 0 and link.exists()
+        link.symlink_to(target, target_is_directory=True)
+        return True
+    except OSError:
+        return False
+
+
+class TestBackupIntegrity:
+    def test_manifest_records_sha256_of_backed_up_files(self, tmp_path: Path):
+        import hashlib
+
+        store = make_store(tmp_path, meta=ORIGINAL_META, boot=b"<original-boot/>")
+        store.apply_lobby("pw")
+        manifest = store.read_manifest()
+        assert manifest is not None
+        assert manifest.startup_meta_sha256 == hashlib.sha256(ORIGINAL_META).hexdigest()
+        assert manifest.boot_flow_sha256 == hashlib.sha256(b"<original-boot/>").hexdigest()
+
+    def test_manifest_round_trips_legacy_json_without_hashes(self):
+        from rdo_lobby_manager.domain.meta_file import BackupManifest
+
+        legacy = (
+            '{"version": 1, "startup_meta_existed": true, '
+            '"boot_flow_existed": false, "captured_at": "x", "source": "existing"}'
+        )
+        manifest = BackupManifest.from_json(legacy)
+        assert manifest.startup_meta_existed is True
+        assert manifest.startup_meta_sha256 is None
+        assert manifest.boot_flow_sha256 is None
+
+    def test_corrupted_backup_meta_refused(self, tmp_path: Path):
+        store = make_store(tmp_path)
+        store.apply_lobby("pw")
+        store.backup_meta_path.write_bytes(b"tampered")
+        with pytest.raises(MetaFileError, match="integrity"):
+            store.restore_public()
+        # The private files must not have been touched.
+        assert store.current().is_active()
+
+    def test_corrupted_backup_boot_flow_refused(self, tmp_path: Path):
+        store = make_store(tmp_path, boot=b"<original-boot/>")
+        store.apply_lobby("pw")
+        store.backup_boot_path.write_bytes(b"tampered")
+        with pytest.raises(MetaFileError, match="integrity"):
+            store.restore_public()
+        assert store.current().is_active()
+
+    def test_missing_backup_meta_refused(self, tmp_path: Path):
+        store = make_store(tmp_path)
+        store.apply_lobby("pw")
+        store.backup_meta_path.unlink()
+        with pytest.raises(MetaFileError, match="missing"):
+            store.restore_public()
+
+    def test_legacy_manifest_without_hash_can_still_restore(self, tmp_path: Path):
+        import json
+
+        store = make_store(tmp_path)
+        store.apply_lobby("pw")
+        data = json.loads(store.manifest_path.read_text(encoding="utf-8"))
+        data.pop("startup_meta_sha256", None)
+        data.pop("boot_flow_sha256", None)
+        data["version"] = 1
+        store.manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        assert store.restore_public() is True
+        assert store.meta_path.read_bytes() == ORIGINAL_META
+
+
+class TestApplyRollbackAndContainment:
+    def test_failed_meta_write_rolls_back_first_apply(self, tmp_path: Path, monkeypatch):
+        from rdo_lobby_manager.domain import meta_file as meta_module
+
+        store = make_store(tmp_path)
+        real_write = meta_module.atomic_write_bytes
+
+        def flaky_write(path: Path, data: bytes) -> None:
+            # Fail only for the new lobby meta; the rollback writes ORIGINAL_META.
+            if path == store.meta_path and data != ORIGINAL_META:
+                raise OSError("disk full")
+            real_write(path, data)
+
+        monkeypatch.setattr(meta_module, "atomic_write_bytes", flaky_write)
+        with pytest.raises(MetaFileError, match="Could not write"):
+            store.apply_lobby("pw")
+        assert store.meta_path.read_bytes() == ORIGINAL_META
+        assert not store.boot_flow_path.exists()
+        assert store.has_backup()
+
+    def test_failed_reapply_restores_previous_private_files(self, tmp_path: Path, monkeypatch):
+        from rdo_lobby_manager.domain import meta_file as meta_module
+
+        store = make_store(tmp_path)
+        store.apply_lobby("first")
+        prev_meta = store.meta_path.read_bytes()
+        prev_boot = store.boot_flow_path.read_bytes()
+        real_write = meta_module.atomic_write_bytes
+
+        def flaky_write(path: Path, data: bytes) -> None:
+            # Fail only for the new lobby meta; the rollback writes prev_meta.
+            if path == store.meta_path and data != prev_meta:
+                raise OSError("disk full")
+            real_write(path, data)
+
+        monkeypatch.setattr(meta_module, "atomic_write_bytes", flaky_write)
+        with pytest.raises(MetaFileError):
+            store.apply_lobby("second", lobby_number=3)
+        assert store.meta_path.read_bytes() == prev_meta
+        assert store.boot_flow_path.read_bytes() == prev_boot
+        assert store.current().passphrase == "first"
+
+    def test_apply_refuses_non_contained_path(self, tmp_path: Path, monkeypatch):
+        from rdo_lobby_manager.domain import meta_file as meta_module
+
+        store = make_store(tmp_path)
+        monkeypatch.setattr(meta_module, "is_path_within", lambda root, target: False)
+        with pytest.raises(MetaFileError, match="symlink/junction"):
+            store.apply_lobby("pw")
+        assert store.meta_path.read_bytes() == ORIGINAL_META
+        assert not store.boot_flow_path.exists()
+        assert not store.has_backup()
+
+    def test_apply_refuses_junction_or_symlinked_x64(self, tmp_path: Path):
+        outside = tmp_path / "outside"
+        (outside / "x64" / "data").mkdir(parents=True)
+        outside_meta = outside / "x64" / "data" / "startup.meta"
+        outside_meta.write_bytes(ORIGINAL_META)
+
+        install = tmp_path / "RDR2"
+        install.mkdir()
+        (install / "RDR2.exe").write_text("x", encoding="utf-8")
+        if not _make_dir_link(install / "x64", outside / "x64"):
+            pytest.skip("cannot create symlink or junction on this system")
+        store = MetaFileStore(install, tmp_path / "backup")
+        with pytest.raises(MetaFileError, match="symlink/junction"):
+            store.apply_lobby("pw")
+        assert outside_meta.read_bytes() == ORIGINAL_META
+        assert not (outside / "x64" / "boot_launcher_flow.ymt").exists()
+
+    def test_restore_refuses_non_contained_path(self, tmp_path: Path, monkeypatch):
+        from rdo_lobby_manager.domain import meta_file as meta_module
+
+        store = make_store(tmp_path)
+        store.apply_lobby("pw")
+        monkeypatch.setattr(meta_module, "is_path_within", lambda root, target: False)
+        with pytest.raises(MetaFileError, match="symlink/junction"):
+            store.restore_public()
+        assert store.current().is_active()

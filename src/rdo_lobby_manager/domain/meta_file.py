@@ -43,6 +43,7 @@ from rdo_lobby_manager.domain.meta_templates import (
     STARTUP_META_TEMPLATE,
 )
 from rdo_lobby_manager.util.atomic_write import atomic_write_bytes, atomic_write_text
+from rdo_lobby_manager.util.fs_security import is_path_within
 from rdo_lobby_manager.util.log import get_logger
 
 _LOG = get_logger(__name__)
@@ -207,16 +208,20 @@ class BackupManifest:
     boot_flow_existed: bool
     captured_at: str
     source: str = "existing"
+    startup_meta_sha256: str | None = None
+    boot_flow_sha256: str | None = None
 
     def to_json(self) -> str:
         return (
             json.dumps(
                 {
-                    "version": 1,
+                    "version": 2,
                     "startup_meta_existed": self.startup_meta_existed,
                     "boot_flow_existed": self.boot_flow_existed,
                     "captured_at": self.captured_at,
                     "source": self.source,
+                    "startup_meta_sha256": self.startup_meta_sha256,
+                    "boot_flow_sha256": self.boot_flow_sha256,
                 },
                 indent=2,
             )
@@ -226,11 +231,15 @@ class BackupManifest:
     @classmethod
     def from_json(cls, text: str) -> BackupManifest:
         data = json.loads(text)
+        meta_sha = data.get("startup_meta_sha256")
+        boot_sha = data.get("boot_flow_sha256")
         return cls(
             startup_meta_existed=bool(data.get("startup_meta_existed", False)),
             boot_flow_existed=bool(data.get("boot_flow_existed", False)),
             captured_at=str(data.get("captured_at", "")),
             source=str(data.get("source", "existing")),
+            startup_meta_sha256=str(meta_sha) if meta_sha else None,
+            boot_flow_sha256=str(boot_sha) if boot_sha else None,
         )
 
 
@@ -439,6 +448,12 @@ class MetaFileStore:
             boot_flow_existed=boot_existed,
             captured_at=datetime.now(UTC).isoformat(timespec="seconds"),
             source=source,
+            startup_meta_sha256=(
+                hashlib.sha256(meta_bytes).hexdigest() if meta_bytes is not None else None
+            ),
+            boot_flow_sha256=(
+                hashlib.sha256(boot_bytes).hexdigest() if boot_bytes is not None else None
+            ),
         )
         atomic_write_text(self.manifest_path, manifest.to_json(), encoding="utf-8", newline="\n")
         _LOG.info(
@@ -468,6 +483,79 @@ class MetaFileStore:
 
     # --- Apply / restore ---
 
+    def _assert_paths_contained(self) -> None:
+        """Refuse to touch game files reached through symlinks or junctions."""
+        for target in (self.meta_path, self.boot_flow_path):
+            if not is_path_within(self.install_path, target):
+                raise MetaFileError(
+                    f"Refusing to modify {target}: the path goes through a "
+                    "symlink/junction or leaves the RDR2 install folder."
+                )
+
+    def _verified_backup_bytes(self, manifest: BackupManifest) -> tuple[bytes | None, bytes | None]:
+        """Load backup files and verify their SHA-256 against the manifest.
+
+        Manifests written by older builds have no checksums; those are accepted
+        as-is. A mismatch or missing file aborts before anything is modified.
+        """
+        meta_bytes: bytes | None = None
+        boot_bytes: bytes | None = None
+        if manifest.startup_meta_existed:
+            try:
+                meta_bytes = self.backup_meta_path.read_bytes()
+            except OSError as exc:
+                raise MetaFileError(f"Backup startup.meta is missing or unreadable: {exc}") from exc
+            if (
+                manifest.startup_meta_sha256
+                and hashlib.sha256(meta_bytes).hexdigest() != manifest.startup_meta_sha256
+            ):
+                raise MetaFileError(
+                    "Backup startup.meta failed its integrity check. Refusing to "
+                    "restore it; apply a lobby to refresh it or clear the backup."
+                )
+        if manifest.boot_flow_existed:
+            try:
+                boot_bytes = self.backup_boot_path.read_bytes()
+            except OSError as exc:
+                raise MetaFileError(
+                    f"Backup boot_launcher_flow.ymt is missing or unreadable: {exc}"
+                ) from exc
+            if (
+                manifest.boot_flow_sha256
+                and hashlib.sha256(boot_bytes).hexdigest() != manifest.boot_flow_sha256
+            ):
+                raise MetaFileError(
+                    "Backup boot_launcher_flow.ymt failed its integrity check. "
+                    "Refusing to restore it; apply a lobby to refresh it or clear the backup."
+                )
+        return meta_bytes, boot_bytes
+
+    def _rollback_failed_apply(
+        self, previous_meta: bytes | None, previous_boot: bytes | None
+    ) -> None:
+        """Best-effort undo after a partially failed apply.
+
+        Restores exactly what was in place immediately before the apply (which
+        may itself have been a previous private lobby or no file at all).
+        """
+        try:
+            if previous_meta is not None:
+                atomic_write_bytes(self.meta_path, previous_meta)
+            elif self.meta_path.exists():
+                self.meta_path.unlink()
+            if previous_boot is not None:
+                atomic_write_bytes(self.boot_flow_path, previous_boot)
+            elif self.boot_flow_path.exists():
+                self.boot_flow_path.unlink()
+        except OSError as exc:
+            _LOG.warning("Could not roll back partially applied lobby files: %s", exc)
+
+    def _read_bytes_or_none(self, path: Path) -> bytes | None:
+        try:
+            return path.read_bytes() if path.is_file() else None
+        except OSError:
+            return None
+
     def apply_lobby(
         self,
         passphrase: str,
@@ -481,15 +569,19 @@ class MetaFileStore:
         """
         if not self.meta_path.parent.is_dir():
             raise MetaFileNotFoundError(f"RDR2 data directory not found: {self.meta_path.parent}")
+        self._assert_paths_contained()
         # Validate and render before touching anything on disk.
         meta_bytes = render_startup_meta_bytes(passphrase, lobby_number, extra_uniqueness)
         boot_bytes = render_boot_launcher_flow_bytes()
 
         self.ensure_backup()
+        previous_meta = self._read_bytes_or_none(self.meta_path)
+        previous_boot = self._read_bytes_or_none(self.boot_flow_path)
         try:
             atomic_write_bytes(self.boot_flow_path, boot_bytes)
             atomic_write_bytes(self.meta_path, meta_bytes)
         except OSError as exc:
+            self._rollback_failed_apply(previous_meta, previous_boot)
             raise MetaFileError(f"Could not write lobby files: {exc}") from exc
         _LOG.info(
             "Applied lobby to %s (passphrase=***, number=%d, uniqueness=%d)",
@@ -512,6 +604,7 @@ class MetaFileStore:
             if current is None:
                 return False
             if current.is_custom_template or self.is_custom_boot_flow_present():
+                self._assert_paths_contained()
                 if self.meta_path.exists():
                     self.meta_path.unlink()
                 if self.is_custom_boot_flow_present():
@@ -526,14 +619,16 @@ class MetaFileStore:
         if not was_private:
             return False
 
+        self._assert_paths_contained()
+        meta_bytes, boot_bytes = self._verified_backup_bytes(manifest)
         try:
-            if manifest.startup_meta_existed:
-                atomic_write_bytes(self.meta_path, self.backup_meta_path.read_bytes())
+            if manifest.startup_meta_existed and meta_bytes is not None:
+                atomic_write_bytes(self.meta_path, meta_bytes)
             elif self.meta_path.exists():
                 self.meta_path.unlink()
 
-            if manifest.boot_flow_existed:
-                atomic_write_bytes(self.boot_flow_path, self.backup_boot_path.read_bytes())
+            if manifest.boot_flow_existed and boot_bytes is not None:
+                atomic_write_bytes(self.boot_flow_path, boot_bytes)
             elif self.boot_flow_path.exists():
                 self.boot_flow_path.unlink()
         except OSError as exc:

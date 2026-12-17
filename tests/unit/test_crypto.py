@@ -99,7 +99,14 @@ class TestKeyManagement:
         assert not key_path.exists()
         encrypt("first call")
         assert key_path.exists()
-        assert key_path.stat().st_size == 32  # 32 raw bytes
+        data = key_path.read_bytes()
+        if os.name == "nt":
+            from rdo_lobby_manager.config.crypto import _KEY_WRAP_MAGIC
+
+            # On Windows the key is DPAPI-wrapped (unless DPAPI is unavailable).
+            assert len(data) == 32 or data.startswith(_KEY_WRAP_MAGIC)
+        else:
+            assert len(data) == 32  # 32 raw bytes
 
     def test_reuses_existing_key(self, isolated_data_dir: Path):
         """Two encrypt() calls use the same key, so cross-call decrypt works."""
@@ -151,6 +158,80 @@ class TestKeyManagement:
         # Mask out file-type bits and check the permission bits
         perms = stat.S_IMODE(mode)
         assert perms == stat.S_IRUSR | stat.S_IWUSR  # 0o600
+
+    def test_raw_legacy_key_file_is_still_read(self, isolated_data_dir: Path):
+        """A 32-byte raw key from an older build keeps working."""
+        import secrets
+
+        from rdo_lobby_manager.config.paths import crypto_key_file
+
+        crypto_key_file().write_bytes(secrets.token_bytes(32))
+        reset_cached_fernet()
+        ct = encrypt("legacy key works")
+        assert decrypt(ct) == "legacy key works"
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_windows_key_is_dpapi_wrapped(self, isolated_data_dir: Path):
+        from rdo_lobby_manager.config.crypto import _KEY_WRAP_MAGIC
+        from rdo_lobby_manager.config.paths import crypto_key_file
+        from rdo_lobby_manager.util import dpapi
+
+        if not dpapi.available() or dpapi.protect(b"x" * 32) is None:
+            pytest.skip("DPAPI unavailable in this environment")
+        encrypt("trigger key creation")
+        assert crypto_key_file().read_bytes().startswith(_KEY_WRAP_MAGIC)
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_legacy_raw_key_is_wrapped_after_first_read(self, isolated_data_dir: Path):
+        import secrets
+
+        from rdo_lobby_manager.config.crypto import _KEY_WRAP_MAGIC
+        from rdo_lobby_manager.config.paths import crypto_key_file
+        from rdo_lobby_manager.util import dpapi
+
+        if not dpapi.available() or dpapi.protect(b"x" * 32) is None:
+            pytest.skip("DPAPI unavailable in this environment")
+        crypto_key_file().write_bytes(secrets.token_bytes(32))
+        reset_cached_fernet()
+        ct = encrypt("migrated key works")
+        assert crypto_key_file().read_bytes().startswith(_KEY_WRAP_MAGIC)
+        assert decrypt(ct) == "migrated key works"
+
+    @pytest.mark.skipif(os.name != "nt", reason="DPAPI is Windows-only")
+    def test_tampered_wrapped_key_raises_keyfileerror(self, isolated_data_dir: Path):
+        from rdo_lobby_manager.config.crypto import _KEY_WRAP_MAGIC
+        from rdo_lobby_manager.config.paths import crypto_key_file
+        from rdo_lobby_manager.util import dpapi
+
+        if not dpapi.available() or dpapi.protect(b"x" * 32) is None:
+            pytest.skip("DPAPI unavailable in this environment")
+        encrypt("trigger key creation")
+        path = crypto_key_file()
+        data = bytearray(path.read_bytes())
+        assert data.startswith(_KEY_WRAP_MAGIC)
+        data[-1] ^= 0xFF
+        path.write_bytes(bytes(data))
+        reset_cached_fernet()
+        with pytest.raises(KeyFileError, match="DPAPI"):
+            encrypt("anything")
+
+    def test_exclusive_create_does_not_overwrite_existing_key(self, isolated_data_dir: Path):
+        from rdo_lobby_manager.config.crypto import _create_key_file_exclusive
+        from rdo_lobby_manager.config.paths import crypto_key_file
+
+        path = crypto_key_file()
+        path.write_bytes(b"a" * 32)
+        assert _create_key_file_exclusive(path, b"b" * 32) is False
+        assert path.read_bytes() == b"a" * 32
+
+    def test_exclusive_create_writes_when_missing(self, isolated_data_dir: Path):
+        from rdo_lobby_manager.config.crypto import _create_key_file_exclusive
+        from rdo_lobby_manager.config.paths import crypto_key_file
+
+        path = crypto_key_file()
+        assert _create_key_file_exclusive(path, b"c" * 32) is True
+        assert path.read_bytes() == b"c" * 32
+        assert not list(path.parent.glob(".*.tmp"))
 
 
 class TestIsEncryptedToken:

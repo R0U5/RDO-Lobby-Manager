@@ -16,6 +16,7 @@ from rdo_lobby_manager.domain.install_detect import (
     diagnostics,
     find_all_candidates,
     find_valid_installs,
+    is_network_path,
     is_valid_rdr2_install,
     validate_user_path,
 )
@@ -459,6 +460,24 @@ class TestValidateUserPath:
 
 
 # --- diagnostics ---
+
+
+class TestNetworkPaths:
+    def test_unc_path_detected(self):
+        assert is_network_path(Path(r"\\server\share\Red Dead Redemption 2")) is True
+        assert is_network_path(Path("//server/share/RDR2")) is True
+
+    def test_local_path_not_network(self, tmp_path: Path):
+        assert is_network_path(tmp_path) is False
+
+    def test_valid_install_rejects_unc_path(self, tmp_path: Path):
+        # A UNC-looking path is rejected before any filesystem probing.
+        assert is_valid_rdr2_install(Path(r"\\server\share\Red Dead Redemption 2")) is False
+
+    def test_validate_user_path_rejects_network_path(self):
+        result = validate_user_path(Path(r"\\server\share\Red Dead Redemption 2"))
+        assert result.is_valid is False
+        assert "Network paths" in result.notes
 
 
 class TestDiagnostics:
