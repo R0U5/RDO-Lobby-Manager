@@ -122,8 +122,10 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppShortN
 [UninstallDelete]
 ; The PyInstaller bundle's _internal cache is ours to remove. User lobby
 ; data lives under %APPDATA%\RDOLobbyManager and is never touched by the
-; uninstaller.
+; uninstaller. version.json is created at install time (not listed in
+; [Files]), so remove it explicitly or {app} never becomes empty.
 Type: filesandordirs; Name: "{app}\_internal"
+Type: files; Name: "{app}\version.json"
 Type: dirifempty; Name: "{app}"
 
 [Code]
@@ -216,6 +218,7 @@ begin
 
       OutputProgressPage.SetText('Finishing up...', '');
       OutputProgressPage.SetProgress(100, 100);
+      OutputProgressPage.Hide;
     end;
   end
   else if CurStep = ssPostInstall then
