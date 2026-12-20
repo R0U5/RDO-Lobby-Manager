@@ -160,10 +160,8 @@ begin
   { Defensive: the app directory should exist by ssPostInstall, but do not let a
     missing directory turn the write into a silent no-op. }
   ForceDirectories(ExpandConstant('{app}'));
-  if not FileExists(VersionInfoFile) then
-  begin
-    SaveStringToFile(VersionInfoFile, VersionInfo, False);
-  end;
+  { Always rewrite: on upgrade the old version.json must not survive. }
+  SaveStringToFile(VersionInfoFile, VersionInfo, False);
 end;
 
 procedure InitializeWizard();

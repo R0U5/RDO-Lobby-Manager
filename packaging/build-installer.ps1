@@ -466,7 +466,15 @@ try {
     if ($Sign) {
         Sign-Installer -InstallerPath $installerPath
     }
-    
+
+    # Publish a checksum for the exact artifact (post-signing, so it matches
+    # what is uploaded and attached to the release).
+    $installerHash = (Get-FileHash -Algorithm SHA256 -Path $installerPath).Hash.ToLowerInvariant()
+    $sumsPath = Join-Path $script:distDir 'SHA256SUMS.txt'
+    "$($(Split-Path -Leaf $installerPath))  $installerHash" | Set-Content -LiteralPath $sumsPath -Encoding ASCII
+    Write-Log "SHA256: $installerHash"
+    Write-Log "Sums: $sumsPath"
+
     # Output the installer path for CI/CD
     Write-Host "INSTALLER_PATH=$installerPath"
     
