@@ -340,7 +340,7 @@ function Build-InnoSetup {
     
     # Run Inno Setup
     $isccArgs = @(
-        '/DMyAppVersion=' + $Version,
+        "/DMyAppVersion=$Version",
         $issPath
     )
     
