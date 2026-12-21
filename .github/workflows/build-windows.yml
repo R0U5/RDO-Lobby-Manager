@@ -170,11 +170,23 @@ jobs:
           }
           Write-Host "Silent install smoke-test passed: $installedExe"
 
+      - name: Write SHA256SUMS
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -Path dist -Filter "RDO-Lobby-Manager-Setup-*.exe" -File |
+            Select-Object -First 1
+          if (-not $installer) { throw "No installer found for checksum" }
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $installer.FullName).Hash.ToLowerInvariant()
+          "$($installer.Name)  $hash" | Set-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'dist/SHA256SUMS.txt') -Encoding ASCII
+          Get-Content (Join-Path $env:GITHUB_WORKSPACE 'dist/SHA256SUMS.txt')
+
       - name: Upload artefact
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: RDO-Lobby-Manager-Setup
-          path: dist/RDO-Lobby-Manager-Setup-*.exe
+          path: |
+            dist/RDO-Lobby-Manager-Setup-*.exe
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
 
@@ -197,5 +209,7 @@ jobs:
       - name: Attach to release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          files: dist/RDO-Lobby-Manager-Setup-*.exe
+          files: |
+            dist/RDO-Lobby-Manager-Setup-*.exe
+            dist/SHA256SUMS.txt
           fail_on_unmatched_files: true

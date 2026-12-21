@@ -551,5 +551,31 @@ def test_gitignore_hygiene():
         assert entry in content, f"Missing {entry} in .gitignore"
 
 
+def test_iss_version_json_rewritten_on_upgrade():
+    """version.json must be refreshed, not only created on first install."""
+    content = _read(PACKAGING_DIR / "rdo-lobby-manager.iss")
+    assert "if not FileExists(VersionInfoFile)" not in content, (
+        "version.json is still conditional; upgrades would keep the old version"
+    )
+    assert "SaveStringToFile(VersionInfoFile, VersionInfo, False)" in content, (
+        "version.json must be written on every install/upgrade"
+    )
+    assert "Always rewrite" in content, "Upgrade behavior should be documented"
+
+
+def test_workflow_publishes_sha256sums():
+    """The build uploads and the release attaches SHA256SUMS.txt."""
+    content = _read(WORKFLOW_PATH)
+    assert "Write SHA256SUMS" in content, "Build job does not write SHA256SUMS.txt"
+    assert "dist/SHA256SUMS.txt" in content, "SHA256SUMS.txt is not uploaded/attached"
+
+    workflow = yaml.safe_load(content)
+    release_files = ""
+    for step in workflow["jobs"]["release"]["steps"]:
+        if step.get("name") == "Attach to release":
+            release_files = step["with"]["files"]
+    assert "dist/SHA256SUMS.txt" in release_files, "Release job does not attach SHA256SUMS.txt"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
